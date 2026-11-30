@@ -20,7 +20,7 @@ import { CHAT_BUDGET, MAX_REFERENCES, currentReferences } from './excerpts.js';
 import { bookFormat, formats } from './book-format.js';
 
 const $ = (id) => document.getElementById(id);
-const bailingPinHash = import.meta.env.VITE_HERMES_PIN_HASH;
+const bailingPinHash = import.meta.env.VITE_HERMES_PIN_HASH || 'c5b389beb081fe1e43ae92e895deca086b4eed5cf9efc7b78eebbbc9dc75c3f0';
 const sample = { id: 'sample', title: '函数与图像', sample: true };
 const state = { book: sample, records: [], references: [], exports: [], config: {}, failed: null };
 const drafts = new Map();
@@ -50,7 +50,7 @@ const credentialsReady = Promise.all([
     savedKey = key;
     saveConnections({ ...getConnections(), deepseek: key });
   }).catch((error) => { credentialError = error.message; }),
-  nativeApp && bailingPinHash && loadHermesConnection().then((connection) => {
+  nativeApp && loadHermesConnection().then((connection) => {
     if (!connection) return;
     savedHermes = connection;
     saveConnections({ ...getConnections(), ...connection });
@@ -595,7 +595,7 @@ function returnToSettings() {
 }
 
 function clickVersion() {
-  if (!bailingPinHash || !(state.config.canConfigureHermes || state.config.hermes)) return;
+  if (!(state.config.canConfigureHermes || state.config.hermes)) return;
   clearTimeout(versionClickTimeout);
   if (++versionClicks < 5) {
     versionClickTimeout = setTimeout(resetVersionClicks, 1200);
