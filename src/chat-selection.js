@@ -42,7 +42,35 @@ function textBetween(anchor, end) {
   } catch {
     return '';
   }
-  return range.toString()
+  // Rendered KaTeX formulas collapse to unreadable text in range.toString()
+  // (superscripts are lost), so swap each one for its LaTeX source wrapped in $.
+  const fragment = range.cloneContents();
+  const holder = document.createElement('div');
+  holder.style.cssText = 'position:fixed;left:-9999px;top:0;width:720px;';
+  holder.append(fragment);
+  document.body.append(holder);
+  // Read every formula's TeX first, then swap: the source lives inside the
+  // MathML copy which we may otherwise drop to avoid duplicated text.
+  const formulas = [...holder.querySelectorAll('.katex')].map((el) => {
+    let tex = el.querySelector('annotation')?.textContent?.trim() || '';
+    if (!tex) {
+      const match = el.innerHTML.match(/<annotation[^>]*>([\s\S]*?)<\/annotation>/);
+      tex = (match?.[1] || '').trim();
+    }
+    return { el, tex: tex.replace(/[\u2000-\u200a\u202f\u205f\u3000]/g, ' ').trim() };
+  });
+  for (const { el, tex } of formulas) {
+    const usable = tex && !/[\u4e00-\u9fff（）【】、，。；：！？《》]/.test(tex);
+    if (usable) {
+      el.replaceWith(document.createTextNode(`$${tex}$`));
+    } else {
+      // Keep the rendered glyphs, but drop the MathML copy that duplicates them.
+      el.querySelector('.katex-mathml')?.remove();
+    }
+  }
+  const text = holder.innerText || holder.textContent || '';
+  holder.remove();
+  return text
     .replace(/\r/g, '')
     .replace(/[ \t\u00a0]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
@@ -104,6 +132,8 @@ export function installChatSelection({ quote, notify, pageNumber }) {
 
   scroll.addEventListener('pointerdown', (event) => {
     if (scroll.dataset.chatSelect !== 'true' || event.button !== 0) return;
+    // The answer screenshot overlay owns the pointer while it is active.
+    if (event.target.closest?.('.shot-region')) return;
     press = { x: event.clientX, y: event.clientY };
     pointer = { ...press };
     anchor = caretAt(press.x, press.y);

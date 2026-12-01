@@ -3,7 +3,7 @@ import { version } from '../package.json';
 import changelog from '../docs/CHANGELOG.md?raw';
 import { Reader } from './reader.js';
 import { listBooks, listRecords, newId, readState, removeBook, saveBook, saveRecord, saveState } from './storage.js';
-import { getConfiguration, getConnections, saveConnections, sendPdfToFeishu, sendToFeishu, streamAnswer, suggestBookTitle } from './api.js';
+import { getConfiguration, getConnections, saveConnections, sendPdfToFeishu, sendToFeishu, streamAnswer, suggestBookTitle, convertOfficeFile } from './api.js';
 import { formatDate, groupRecords, sourceLabel } from './records.js';
 import { loadDeepSeekKey, loadHermesConnection, rememberDeepSeekKey, rememberHermesConnection } from './credential-store.js';
 import { hermesEndpoint, matchesHermesPin, validHermesKey } from './hermes.js';
@@ -13,6 +13,7 @@ import { installPenShortcuts } from './pen-shortcuts.js';
 import { installWhiteboard } from './whiteboard.js';
 import { installNoteBoard } from './note-board.js';
 import { installChatSelection } from './chat-selection.js';
+import { installAnswerShot } from './answer-shot.js';
 import { installTheme } from './theme.js';
 import { installVoice } from './voice.js';
 import { nativeApp } from './platform.js';
@@ -45,6 +46,9 @@ let teachingPreferences = { profile: '', mode: 'default', style: '' };
 const preferencesReady = readState('teachingPreferences').then((saved) => {
   if (saved) teachingPreferences = saved;
 }).catch(() => {});
+if (!nativeApp) {
+  try { saveConnections({ ...getConnections(), access: localStorage.getItem('teachAccess') || '' }); } catch { /* Storage may be disabled. */ }
+}
 const credentialsReady = Promise.all([
   loadDeepSeekKey().then((key) => {
     savedKey = key;
@@ -210,6 +214,7 @@ function scrollToEnd() {
 }
 
 function displayThread() {
+  answerSnapshot.cancel();
   $('messages').replaceChildren();
   const records = state.records.filter((record) => record.bookId === state.book.id);
   $('welcome').hidden = Boolean(records.length);
@@ -441,6 +446,40 @@ async function closeBookTab(id) {
   renderBookTabs();
 }
 
+function askConvertOffice(fileName, formatName) {
+  return new Promise((resolve) => {
+    const dialog = $('office-convert');
+    if (!dialog) {
+      resolve(false);
+      return;
+    }
+    const text = $('office-convert-text');
+    const hint = dialog.querySelector('.hint');
+    const yes = $('office-convert-yes');
+    const no = $('office-convert-no');
+    // The Android/Harmony app has no Word/PowerPoint to drive, so conversion is
+    // desktop-only: show an explanation instead of an option that would fail.
+    const canConvert = Boolean(state.config.canConvertOffice);
+    if (canConvert) {
+      text.textContent = `《${fileName}》是 ${formatName} 课件，是否先转换为 PDF 再导入？`;
+      if (hint) hint.hidden = false;
+      yes.hidden = false;
+      no.textContent = '直接打开';
+    } else {
+      text.textContent =
+        `《${fileName}》是 ${formatName} 课件。转换需要连接装有 Word 或 PowerPoint 的 Windows 电脑。直接打开时公式和特殊符号可能有偏差。`;
+      if (hint) hint.hidden = true;
+      yes.hidden = true;
+      no.textContent = '知道了，直接打开';
+    }
+    dialog.returnValue = '';
+    yes.onclick = () => dialog.close('pdf');
+    no.onclick = () => dialog.close('direct');
+    dialog.addEventListener('close', () => resolve(canConvert && dialog.returnValue === 'pdf'), { once: true });
+    dialog.showModal();
+  });
+}
+
 async function importBooks(files) {
   if (!files.length || importingBooks) return;
   importingBooks = true;
@@ -455,8 +494,27 @@ async function importBooks(files) {
     for (const file of files) {
       const extension = bookFormat(file);
       if (!extension) continue;
+      let finalFile = file;
+      let finalExtension = extension;
+      // Office documents are re-typeset by the local renderer, which distorts
+      // formulas. Ask through an in-app dialog: browsers can silently block
+      // window.confirm, which would skip the conversion.
+      if (extension !== 'pdf') {
+        const wantPdf = await askConvertOffice(file.name, formats[extension]);
+        if (wantPdf) {
+          feedback('正在转换为 PDF，请稍候…');
+          try {
+            finalFile = await convertOfficeFile(file, extension);
+            finalExtension = 'pdf';
+          } catch (error) {
+            feedback(`转换失败（${error.message}），按原格式导入。`);
+            finalFile = file;
+            finalExtension = extension;
+          }
+        }
+      }
       const title = file.name.replace(new RegExp(`\\.${extension}$`, 'i'), '').slice(0, 290) || '未命名课件';
-      books.push({ id: newId(), title, file, extension, imported: Date.now() });
+      books.push({ id: newId(), title, file: finalFile, extension: finalExtension, imported: Date.now() });
     }
     if (!books.length) {
       feedback('请选择 PDF、Word（.docx、.doc）或 PPT（.pptx、.ppt）文件。');
@@ -474,9 +532,10 @@ async function importBooks(files) {
       if (!opened && !changingBook && !state.stream) {
         try { activated = await activateBook(book); }
         catch (error) {
+          console.error('[import] 打开课本失败:', error);
           openError = error;
           rejected++;
-          continue;
+          // Still save it below so the user can open it from the shelf later.
         }
         opened = activated;
       }
@@ -547,7 +606,7 @@ async function openSettings(section) {
   $('configuration-hint').textContent = nativeApp ?
     '讲解师密钥加密保存在本机，重启后自动读取。清空密钥并应用设置即可移除。飞书凭据在本次打开期间使用。' :
     state.config.canSupplyCredentials ?
-      'DeepSeek API Key 加密保存在当前浏览器。清空密钥并应用设置即可移除。飞书凭据和访问口令在本次会话期间使用。' :
+      'DeepSeek API Key 加密保存在当前浏览器。清空密钥并应用设置即可移除。访问口令保留在当前浏览器，飞书凭据在本次会话期间使用。' :
       '局域网 HTTP 由电脑端的 .env 提供 API 凭据。平板上的课本和批注保存在平板。';
   $('access-code').value = settings.access;
   $('deepseek-key').value = settings.deepseek;
@@ -700,6 +759,7 @@ async function ask(question, references = state.references, { preserveDraft = fa
 
   const record = { id: newId(), bookId: state.book.id, bookTitle: state.book.title,
     date: new Date().toISOString(), question, references: [...references] };
+  answerSnapshot.cancel();
   const controller = new AbortController();
   state.stream = controller;
   state.failed?.forEach((node) => node.remove());
@@ -1117,6 +1177,13 @@ $('settings-form').onsubmit = async (event) => {
     const preferencesSaved = await saveState('teachingPreferences', teachingPreferences).then(() => true).catch(() => false);
     $('settings').close();
     await refreshConfiguration();
+    if (!nativeApp) {
+      const { access } = getConnections();
+      try {
+        if (!access) localStorage.removeItem('teachAccess');
+        else if (state.config.requiresCode && state.config.authorized) localStorage.setItem('teachAccess', access);
+      } catch { /* Settings remain available for this session. */ }
+    }
     feedback(state.config.requiresCode && !state.config.authorized ? '局域网口令不正确。' :
       credentialError || (preferencesSaved ? '设置已应用。' : '本机未能保存用户画像与回复风格，本次打开期间仍可使用。'));
   } finally { if (submit) submit.disabled = false; }
@@ -1150,15 +1217,21 @@ chatSelection = installChatSelection({
   pageNumber: () => reader.page || 1,
 });
 const fingerInkReady = readState('fingerInk').catch(() => false).then((value) => { reader.fingerInk = value; });
+const answerSnapshot = installAnswerShot({
+  quote: addExcerpt,
+  notify: feedback,
+  getBook: () => state.book,
+  pageNumber: () => reader.page || 1,
+});
 installDividers();
 installToolPressFeedback();
 installScrollThumb($('reader'));
 installScrollThumb($('chat-scroll'));
 installTheme();
 const whiteboard = installWhiteboard({ notify: feedback, allowFingerInk: () => reader.fingerInk });
-installNoteBoard({
+const noteBoard = installNoteBoard({
   notify: feedback,
-  onInkInput: () => {},
+  allowFingerInk: () => reader.fingerInk,
   snapshots: async ({ text = false } = {}) => state.references.filter((ref) => (text ? ref.text : ref.image)),
   captureSelection: async () => {
     try {
@@ -1167,7 +1240,7 @@ installNoteBoard({
     } catch { return null; }
   },
 });
-installPenShortcuts({ reader, whiteboard, showBook: () => showPanel('book') });
+installPenShortcuts({ reader, whiteboard, noteBoard, showBook: () => showPanel('book') });
 if (nativeApp) $('export-docx').textContent = '保存 Word';
 async function initialize() {
   await credentialsReady;

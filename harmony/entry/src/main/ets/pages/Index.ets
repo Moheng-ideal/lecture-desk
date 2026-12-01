@@ -21,11 +21,13 @@ struct Index {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
-  private async pickBooks(result: FileSelectorResult, multiple: boolean): Promise<void> {
+  private async pickFiles(result: FileSelectorResult, multiple: boolean, images: boolean): Promise<void> {
     try {
       const options = new picker.DocumentSelectOptions();
       options.maxSelectNumber = multiple ? 500 : 1;
-      options.fileSuffixFilters = ['课件 (*.pdf;*.docx;*.doc;*.pptx;*.ppt)|.pdf,.docx,.doc,.pptx,.ppt'];
+      options.fileSuffixFilters = images
+        ? ['图片 (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)|.png,.jpg,.jpeg,.webp,.gif,.bmp']
+        : ['课件 (*.pdf;*.docx;*.doc;*.pptx;*.ppt)|.pdf,.docx,.doc,.pptx,.ppt'];
       const files = await new picker.DocumentViewPicker(this.getAbility()).select(options);
       result.handleFileList(files);
     } catch {
@@ -106,7 +108,8 @@ struct Index {
         })
         .onShowFileSelector((event) => {
           if (!event) return false;
-          this.pickBooks(event.result, event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode);
+          const images = event.fileSelector.getAcceptType().some((type: string): boolean => type.startsWith('image/'));
+          this.pickFiles(event.result, event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode, images);
           return true;
         })
       if (this.startupFailed) {

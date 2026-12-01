@@ -56,7 +56,11 @@ export class DeskBridge {
   }
 
   observeTouch(event: TouchEvent): void {
-    if (event.type !== TouchType.Down) return;
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.penDownAt = 0;
+      return;
+    }
+    if (event.type !== TouchType.Down && event.type !== TouchType.Move) return;
     this.penDownAt = event.sourceTool === SourceTool.Pen ? Date.now() : 0;
     this.penForce = Math.min(1, Math.max(0, event.pressure ?? 0));
   }

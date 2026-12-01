@@ -31,6 +31,10 @@ export function formatAnswer(target, text) {
   target.className = 'formatted';
   target.innerHTML = DOMPurify.sanitize(parser.parse(text), {
     FORBID_TAGS: ['img', 'iframe', 'audio', 'video', 'style', 'form', 'input'],
+    // KaTeX keeps the original TeX in <annotation>; keep it so excerpts (and the
+    // note editor) can re-render formulas instead of copying glyph soup.
+    ADD_TAGS: ['annotation', 'semantics'],
+    ADD_ATTR: ['encoding'],
   });
   for (const code of target.querySelectorAll('pre > code.language-diagram')) {
     const diagram = parseDiagram(code.textContent);

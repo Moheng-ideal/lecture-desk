@@ -8,7 +8,7 @@
 
 ## 下载安装
 
-**讲课台（Android APK）** · [服务器下载 v0.8.10](http://8.141.106.190/lecture-desk/lecture-desk-android-0.8.10.apk) · [GitHub 下载 v0.8.9](https://github.com/Moheng-ideal/lecture-desk/releases/download/v0.8.9-android/lecture-desk-android-0.8.9.apk) · [更新日志](docs/CHANGELOG.md)
+**讲课台 v0.8.11（Android APK）** · [服务器下载](http://8.141.106.190/lecture-desk/lecture-desk-android-0.8.11.apk) · [GitHub 下载](https://github.com/Moheng-ideal/lecture-desk/releases/download/v0.8.11-android/lecture-desk-android-0.8.11.apk) · [更新日志](docs/CHANGELOG.md)
 
 - Android 平板下载 APK 后，打开文件并按系统提示安装。
 - HarmonyOS 5.0 及以上的华为平板，可在支持的机型上通过「卓易通」打开 APK 并尝试安装，兼容性以设备实测为准。开发者也可以参考[鸿蒙工程及真机签名说明](harmony/README.md)。
@@ -17,7 +17,8 @@
 
 - **课件阅读与批注**。可批量导入 PDF、Word 和 PPT，通过标签页切换课件。支持连续滚动、双指缩放、触控笔批注和框选截图。可以双击标签页改名，或让 AI 读图建议名称。带批注的课件可导出为 PDF 或上传飞书云盘。
 - **白板**。点顶部「白板」打开浮动小窗，默认在讲解区打开。拖动标题栏移动小窗，松手即停。点顶部「白板」可随时复位。拖左右下边或四角可调整大小。小窗外的课本与讲解区仍可操作。白板画布支持平移、缩放、压感笔刷以及点擦、整笔擦和圈选擦除。
-- **笔快捷工具**。点顶部「笔工具」，可在最近用笔接触的区域选择现有工具。Android 版也可通过系统转发的手写笔侧键打开工具盘。
+- **笔记**。支持多页手写、插入课本和问答截图、编辑 LaTeX 公式和导出 PDF。可从相册或文件插入图片。
+- **笔快捷工具**。点顶部「笔工具」，可按最近一次落笔位置打开课本、白板或笔记工具。Android 版也可通过设备转发的笔身轻捏或侧键打开工具盘。
 - **DeepSeek 讲解师**。可直接分析课件截图或讲解当前页，每次提问最多带 8 张截图。内置公式排版和教学示意图，公式随回答生成显示。可设置自定义提示词和用户画像。Android 版支持按住录音，松手后由 DeepSeek 转写并提问。
 - **问答录**。问题、课件截图、历史文字引用和 AI 回答可按课本折叠查看，支持整本或逐条选择，导出为 Word 或保存为可编辑的飞书云文档。
 
@@ -50,6 +51,8 @@ npm start
 ```
 
 电脑访问 `http://127.0.0.1:8787`。要让华为平板通过同一 Wi-Fi 访问，将 [环境变量样例](.env.example) 复制为项目目录下的 `.env`。设置 `TEACH_HOST=0.0.0.0`，填写至少 12 个字符的 `TEACH_PASS`，并把 DeepSeek 和飞书凭据放在电脑的 `.env` 中。重新运行 `npm start`，在平板上访问终端打印的局域网地址，并输入访问口令。局域网 HTTP 用于可信网络。
+
+Windows 上运行本机服务时，可用 Word 或 PowerPoint 把 Office 课件转换为 PDF 再导入。平板应用支持直接打开原文件，也可以导入已转好的 PDF。 [Office 转换说明](docs/Office课件转换说明.md)
 
 ```powershell
 npm test
