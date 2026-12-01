@@ -3,6 +3,9 @@ import { recordSections, sourceLabel } from '../src/records.js';
 import { CHAT_BUDGET, MAX_REFERENCES, isExcerptImage } from '../src/excerpts.js';
 import { hermesEndpoint, matchesHermesPin, validHermesKey } from '../src/hermes.js';
 
+export const OFFICE_LIMIT = 120 * 1024 * 1024;
+const OFFICE_FORMATS = new Set(['doc', 'docx', 'ppt', 'pptx']);
+
 const DEEPSEEK = 'https://api.deepseek.com/chat/completions';
 // NK-GeniOS (HiAgent v1.6) — campus-free alternative to DeepSeek. The Apikey
 // itself identifies which agent is used, so no app_id is needed here.
@@ -599,9 +602,13 @@ async function saveFeishu(body, credentials, fetcher) {
   return json({ url, created: true });
 }
 
-export async function handleApi(request, env = {}, { hosted = false, localApp = false, fetcher = fetch, hermesFetcher } = {}) {
+export async function handleApi(request, env = {}, { hosted = false, localApp = false, fetcher = fetch, hermesFetcher, office } = {}) {
   const url = new URL(request.url);
-  const sameOrigin = localApp || request.headers.get('origin') === url.origin;
+  const origin = request.headers.get('origin');
+  const referer = request.headers.get('referer') || '';
+  const sameOrigin = localApp || origin === url.origin;
+  const sameOriginGet = sameOrigin || (!origin &&
+    (request.headers.get('sec-fetch-site') === 'same-origin' || referer.startsWith(`${url.origin}/`)));
   const privateServerCredentials = !hosted || Boolean(request.headers.get('oai-authenticated-user-id'));
   const canSupplyCredentials = httpsOrLocal(url);
   const canConfigureHermes = localApp && canSupplyCredentials && Boolean(hermesFetcher);
@@ -617,12 +624,42 @@ export async function handleApi(request, env = {}, { hosted = false, localApp = 
   try {
     if (url.pathname === '/api/config' && request.method === 'GET') {
       return json({
-        model: MODEL, requiresCode, authorized, canSupplyCredentials,
+        model: MODEL, requiresCode, authorized, canSupplyCredentials, canConvertOffice: Boolean(office),
         canConfigureHermes,
         deepseek: Boolean(authorized && configured?.deepseek),
         vision: Boolean(authorized && configured?.vision),
         hermes: Boolean(webHermes),
         feishu: Boolean(authorized && configured?.appId && configured?.secret && configured?.folder),
+      });
+    }
+    const taskMatch = /^\/api\/convert\/([0-9a-f-]{36})$/.exec(url.pathname);
+    if (url.pathname === '/api/convert' || taskMatch) {
+      const polling = Boolean(taskMatch);
+      if (request.method !== (polling ? 'GET' : 'POST')) throw new HttpError(405, '请求方法不受支持。');
+      if (!(polling ? sameOriginGet : sameOrigin)) throw new HttpError(403, '请从讲课台页面发起请求。');
+      if (!authorized) throw new HttpError(401, '请输入局域网访问口令。');
+      if (!office) throw new HttpError(503, '转换需要运行在装有 Word 或 PowerPoint 的 Windows 电脑上。');
+      if (!polling) {
+        const ext = (url.searchParams.get('ext') || '').toLowerCase();
+        if (!OFFICE_FORMATS.has(ext)) throw new HttpError(400, '不支持转换为 PDF 的文件类型。');
+        if (Number(request.headers.get('content-length')) > OFFICE_LIMIT) throw new HttpError(413, '文件超过 120 MB，无法转换。');
+        const data = new Uint8Array(await request.arrayBuffer());
+        if (!data.length) throw new HttpError(400, '文件内容为空。');
+        if (data.length > OFFICE_LIMIT) throw new HttpError(413, '文件超过 120 MB，无法转换。');
+        const id = office.start(data, ext);
+        if (!id) throw new HttpError(429, '课件转换队列已满，请稍后重试。');
+        return json({ id }, 202);
+      }
+      const task = office.get(taskMatch[1]);
+      if (!task) throw new HttpError(404, '转换任务不存在或已过期。');
+      if (task.status === 'pending') return json({ status: 'pending' });
+      if (task.status === 'error') throw new HttpError(500, task.error);
+      return new Response(task.pdf, {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Length': String(task.pdf.length),
+          'Cache-Control': 'no-store',
+        },
       });
     }
     if (!['/api/chat', '/api/book-title', '/api/feishu', '/api/feishu-pdf'].includes(url.pathname)) throw new HttpError(404, '接口不存在。');

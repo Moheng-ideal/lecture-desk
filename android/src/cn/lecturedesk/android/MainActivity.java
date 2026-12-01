@@ -73,9 +73,14 @@ public final class MainActivity extends Activity {
             @Override public boolean onShowFileChooser(WebView web, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (picker != null) picker.onReceiveValue(null);
                 picker = callback;
+                boolean images = false;
+                for (String type : params.getAcceptTypes()) {
+                    if (type != null && type.startsWith("image/")) { images = true; break; }
+                }
                 Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, BOOK_MIME_TYPES)
+                    .setType(images ? "image/*" : "*/*")
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                if (!images) pick.putExtra(Intent.EXTRA_MIME_TYPES, BOOK_MIME_TYPES);
                 try { startActivityForResult(pick, PICK_BOOK); }
                 catch (ActivityNotFoundException error) { selectedBooks(null); }
                 return true;
@@ -91,12 +96,15 @@ public final class MainActivity extends Activity {
         penTest.motion("TOUCH", event);
         if (handlePenButton(event)) return true;
         int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-            int index = event.getActionIndex();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN ||
+            (action == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1)) {
+            int index = action == MotionEvent.ACTION_MOVE ? 0 : event.getActionIndex();
             int tool = event.getToolType(index);
             contactPressure = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER
                 ? Math.max(0, Math.min(1, event.getPressure(index))) : -1;
             contactTime = SystemClock.uptimeMillis();
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            contactPressure = -1;
         }
         return super.dispatchTouchEvent(event);
     }
@@ -246,7 +254,8 @@ public final class MainActivity extends Activity {
         if (penTest.back()) return;
         view.evaluateJavascript("(function(){const dialog=document.querySelector('dialog[open]');" +
             "if(dialog){dialog.close();return true;}const palette=document.querySelector('#pen-shortcuts:not([hidden]):not([inert])');" +
-            "if(palette){document.getElementById('pen-shortcuts-open').click();return true;}const board=document.querySelector('#class-board:not([hidden])');" +
+            "if(palette){document.getElementById('pen-shortcuts-open').click();return true;}const note=document.querySelector('#note-board:not([hidden])');" +
+            "if(note){document.getElementById('note-close').click();return true;}const board=document.querySelector('#class-board:not([hidden])');" +
             "if(board){document.getElementById('board-close').click();return true;}const full=document.querySelector('#book-fullscreen[aria-pressed=true]');" +
             "if(full){full.click();return true;}return false;})()", handled -> {
                 if (!"true".equals(handled)) moveTaskToBack(true);

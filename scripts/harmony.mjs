@@ -9,6 +9,7 @@ const licenses = {
   'pdfjs-dist': 'LICENSE',
   docx: 'LICENSE',
   dompurify: 'LICENSE',
+  'html-to-image': 'LICENSE',
   katex: 'LICENSE',
   marked: 'LICENSE.md',
   jszip: 'LICENSE.markdown',

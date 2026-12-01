@@ -3,13 +3,22 @@ const minWidth = 300;
 const minHeight = 195;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
-function viewportBounds() {
+// The floating windows must never slide under the masthead, otherwise their
+// header (and the collapse button) becomes unreachable.
+function mastheadInset() {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue('--masthead-height');
+  const value = parseFloat(raw);
+  return Number.isFinite(value) ? value : 50;
+}
+
+function viewportBounds(inset = 0) {
   const viewport = window.visualViewport;
   const x = viewport?.offsetLeft || 0;
   const y = viewport?.offsetTop || 0;
   const width = viewport?.width || document.documentElement.clientWidth;
   const height = viewport?.height || document.documentElement.clientHeight;
-  return { left: x + margin, top: y + margin, right: x + width - margin, bottom: y + height - margin };
+  const top = y + margin + inset;
+  return { left: x + margin, top, right: x + width - margin, bottom: y + height - margin };
 }
 
 function fit(rect, bounds) {
@@ -33,8 +42,17 @@ function initialRect(bounds, pane, defaultWidth = 540, defaultHeight = 490) {
   }, bounds);
 }
 
-function move(rect, edge, dx, dy, bounds) {
-  if (!edge) return { ...rect, x: rect.x + dx, y: rect.y + dy };
+function move(rect, edge, dx, dy, bounds, keepVisible) {
+  if (!edge && !keepVisible) return { ...rect, x: rect.x + dx, y: rect.y + dy };
+  if (!edge) {
+    // Plain window drag: clamp to the usable area so the header (with its
+    // collapse button) can never slide under the masthead or off-screen.
+    return {
+      ...rect,
+      x: clamp(rect.x + dx, bounds.left, Math.max(bounds.left, bounds.right - rect.width)),
+      y: clamp(rect.y + dy, bounds.top, Math.max(bounds.top, bounds.bottom - rect.height)),
+    };
+  }
   const right = rect.x + rect.width;
   const bottom = rect.y + rect.height;
   const maxWidth = Math.max(rect.width, bounds.right - bounds.left);
@@ -50,10 +68,11 @@ function move(rect, edge, dx, dy, bounds) {
   return { x, y, width, height };
 }
 
-export function installBoardWindow(board, stopInkInput, { width: defaultWidth = 540, height: defaultHeight = 490 } = {}) {
+export function installBoardWindow(board, stopInkInput, { width: defaultWidth = 540, height: defaultHeight = 490, keepVisible = false } = {}) {
   const heading = board.querySelector('.board-head');
   const title = board.querySelector('#board-move, #note-move');
   const pane = document.getElementById("right-pane");
+  const boundsForWindow = () => viewportBounds(keepVisible ? mastheadInset() : 0);
   let rect;
   let drag;
   let pending;
@@ -68,14 +87,14 @@ export function installBoardWindow(board, stopInkInput, { width: defaultWidth = 
 
   function reset() {
     finish();
-    paint(initialRect(viewportBounds(), pane.getBoundingClientRect(), defaultWidth, defaultHeight));
+    paint(initialRect(boundsForWindow(), pane.getBoundingClientRect(), defaultWidth, defaultHeight));
   }
 
   // Reopening keeps the size the user last resized to, but puts the window back
   // at its default position (and clamps the size to the current viewport).
   function reopen() {
     finish();
-    const bounds = viewportBounds();
+    const bounds = boundsForWindow();
     const base = initialRect(bounds, pane.getBoundingClientRect(), defaultWidth, defaultHeight);
     paint(fit({
       x: base.x, y: base.y,
@@ -88,7 +107,7 @@ export function installBoardWindow(board, stopInkInput, { width: defaultWidth = 
   // top-right stays put, the window grows/shrinks leftward. Ink is untouched.
   function resetSize() {
     finish();
-    const bounds = viewportBounds();
+    const bounds = boundsForWindow();
     const base = initialRect(bounds, pane.getBoundingClientRect(), defaultWidth, defaultHeight);
     const right = rect ? rect.x + rect.width : base.x + base.width;
     const top = rect?.y ?? base.y;
@@ -117,7 +136,7 @@ export function installBoardWindow(board, stopInkInput, { width: defaultWidth = 
     if (drag?.id !== event.pointerId) return;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
-    pending = move(drag.rect, drag.edge, dx, dy, viewportBounds());
+    pending = move(drag.rect, drag.edge, dx, dy, boundsForWindow(), keepVisible);
     if (!frame) frame = requestAnimationFrame(() => {
       frame = null;
       paint(pending);
@@ -157,7 +176,7 @@ export function installBoardWindow(board, stopInkInput, { width: defaultWidth = 
       event.preventDefault();
       stopInkInput();
       const distance = event.shiftKey ? 24 : 8;
-      paint(move(rect, handle.dataset.boardResize, step[0] * distance, step[1] * distance, viewportBounds()));
+      paint(move(rect, handle.dataset.boardResize, step[0] * distance, step[1] * distance, boundsForWindow(), keepVisible));
     };
   }
 

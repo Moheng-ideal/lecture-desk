@@ -3,9 +3,11 @@
 // fresh blank page. Ink is stored as normalised (0~1) strokes per page so the
 // board can be resized without losing fidelity.
 import { installBoardWindow } from './board-window.js';
-import { eraseInsidePartial, paintStrokes, traceInk } from './ink.js';
+import { eraseInsidePartial, inkContact, paintStrokes, traceInk } from './ink.js';
 import { InkTools } from './ink-tools.js';
-import { newId } from './storage.js';
+import { newId, readState, saveState } from './storage.js';
+import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import {
   BACKGROUND_LABELS, createNote, dropNote, loadNotes, newPage,
   persistNote, strokeCount, uniqueTitle,
@@ -13,31 +15,70 @@ import {
 
 const byId = (id) => document.getElementById(id);
 
-export function installNoteBoard({ notify, onInkInput, snapshots, captureSelection }) {
+export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSelection }) {
   const board = document.getElementById('note-board');
   const pagesHost = document.getElementById('note-pages');
+  let input;
+
+  // --- pinch zoom (content only, the window keeps its size) ------------------
+  let noteZoom = 1;
+  let pinchState = null;
+  const applyNoteZoom = () => {
+    if (pagesHost) pagesHost.style.setProperty('--note-zoom', String(noteZoom));
+  };
+  if (pagesHost) {
+    pagesHost.addEventListener('touchstart', (event) => {
+      if (event.touches.length !== 2 || input?.stylus) return;
+      stopInkInput();
+      const [a, b] = event.touches;
+      const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      pinchState = { distance: distance || 1, zoom: noteZoom };
+    }, { passive: true });
+    pagesHost.addEventListener('touchmove', (event) => {
+      if (!pinchState || event.touches.length !== 2) return;
+      const [a, b] = event.touches;
+      const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      if (!distance) return;
+      noteZoom = Math.min(3, Math.max(0.6, pinchState.zoom * distance / pinchState.distance));
+      applyNoteZoom();
+      event.preventDefault();
+    }, { passive: false });
+    const endPinch = (event) => {
+      if (!pinchState || event.touches.length >= 2) return;
+      pinchState = null;
+      // Page width changed, so re-measure text formulas against the new width.
+      requestAnimationFrame(() => {
+        for (const bodyEl of pagesHost.querySelectorAll('.note-item-text .note-item-body')) {
+          if (bodyEl.contentEditable === 'false' && bodyEl.__noteItem) {
+            renderTextBody(bodyEl, bodyEl.__noteItem);
+          }
+        }
+      });
+    };
+    pagesHost.addEventListener('touchend', endPinch, { passive: true });
+    pagesHost.addEventListener('touchcancel', endPinch, { passive: true });
+  }
   const listHost = document.getElementById('note-list');
   const titleLabel = document.getElementById('note-title');
   const backgroundSelect = document.getElementById('note-background');
   const openButton = document.getElementById('note-open');
   const closeButton = document.getElementById('note-close');
-    if (!board || !pagesHost) return { open() {}, close() {}, toggle() {} };
 
   let notes = [];
   let active = null;
   let mode = 'pen';
-  let draft = null;
   let undos = [];
   let saveTimer = null;
   let lastPage = null;      // page that owns the most recent stroke/erase
   let lastCanvas = null;
   let suppressGrowUntil = 0; // ignore auto-page growth right after a deletion
 
-  const stopInkInput = () => { draft = null; };
-  const window_ = installBoardWindow(board, stopInkInput, { width: 780, height: 640 });
+  const stopInkInput = () => input?.finish(true);
+  const window_ = installBoardWindow(board, stopInkInput, { width: 780, height: 640, keepVisible: true });
 
   const toolArea = board.querySelector('.board-tool-area');
   const toolsButton = document.createElement('button');
+  toolsButton.id = 'note-ink-config';
   toolsButton.type = 'button';
   toolsButton.hidden = true;
   toolsButton.setAttribute('aria-expanded', 'false');
@@ -56,6 +97,7 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
   );
 
   function setTool(tool) {
+    if (mode !== tool) stopInkInput();
     mode = tool;
     for (const button of board.querySelectorAll('[data-note-tool]')) {
       button.setAttribute('aria-pressed', String(button.dataset.noteTool === tool));
@@ -136,9 +178,12 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
   }
 
   async function switchTo(note) {
+    stopInkInput();
     await flushSave();
     active = note;
+    lastPage = lastCanvas = null;
     undos = [];
+    byId('note-undo').disabled = true;
     titleLabel.textContent = note.title;
     if (backgroundSelect) backgroundSelect.value = note.background;
     renderPages();
@@ -194,19 +239,22 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     }
   }
 
+  function rememberInk(page, before) {
+    undos.push({ page, before });
+    if (undos.length > 40) undos.shift();
+    byId('note-undo').disabled = false;
+  }
+
   function bindInk(canvas, page) {
-    const point = (event) => {
+    const point = (event, fallback = .5) => {
       const box = canvas.getBoundingClientRect();
+      const { nativePressure } = inkContact(event);
       return {
         x: Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)),
         y: Math.min(1, Math.max(0, (event.clientY - box.top) / box.height)),
-        pressure: event.pressure > 0 ? event.pressure : 0.5,
+        pressure: nativePressure > 0 ? nativePressure : event.pressure || fallback,
       };
     };
-    let erasing = false;
-    let lasso = null;
-    // Draw the free-hand lasso path on top of the current page (dashed, same
-    // colour as the reader/whiteboard lasso preview).
     const drawLasso = (path) => {
       const ctx = canvas.getContext('2d');
       if (!ctx || path.length < 2) return;
@@ -227,94 +275,90 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
       ctx.stroke();
       ctx.restore();
     };
-    const eraseAtPoint = (p) => {
-      page.strokes = noteTools.erase(page.strokes, [p], p, canvas.clientWidth, canvas.clientHeight,
-        canvasScale(canvas));
-      paintPage(canvas, page);
-      scheduleSave();
-      syncRemove(page, canvas.closest('.note-page'));
-    };
     canvas.onpointerdown = (event) => {
-      if (event.button !== 0) return;
-      onInkInput?.();
-      lastPage = page;
-      lastCanvas = canvas;
-      canvas.setPointerCapture(event.pointerId);
-      const p = point(event);
-      if (mode === 'eraser') {
-        undos.push(page.strokes.map((stroke) => ({ ...stroke, points: [...stroke.points] })));
-        if (undos.length > 40) undos.shift();
-        if (noteTools.eraser.mode === 'lasso') {
-          // Free-hand lasso: collect the drag path and cut on release.
-          lasso = { points: [p] };
-        } else {
-          erasing = true;
-          eraseAtPoint(p);
-        }
-        event.preventDefault();
-        return;
+      if (event.button !== 0 || mode === 'select' || pinchState) return;
+      const { touch, stylus } = inkContact(event);
+      if (touch && !stylus && !event.isPrimary) return;
+      if (input) {
+        if (!stylus || input.stylus) return;
+        stopInkInput();
       }
-      // InkTools owns brush type / colour / size / opacity for the note panel.
-      draft = { ...noteTools.stroke([p], canvas.clientWidth), last: p };
-      canvas.setPointerCapture(event.pointerId);
-      event.preventDefault();
-    };
-    canvas.onpointermove = (event) => {
-      if (lasso) {
-        const p = point(event);
-        const last = lasso.points[lasso.points.length - 1];
-        if (Math.hypot(p.x - last.x, p.y - last.y) > 0.002) lasso.points.push(p);
+      const fingerPan = touch && !stylus && !allowFingerInk();
+      const id = event.pointerId;
+      const origin = { x: event.clientX, y: event.clientY, left: pagesHost.scrollLeft, top: pagesHost.scrollTop };
+      const before = page.strokes;
+      const start = point(event);
+      const erasing = !fingerPan && mode === 'eraser';
+      const lasso = erasing && noteTools.eraser.mode === 'lasso' ? [start] : null;
+      const draft = !fingerPan && !erasing ? noteTools.stroke([start], canvas.clientWidth) : null;
+      let previous = start;
+
+      function erase(samples, p) {
+        page.strokes = noteTools.erase(page.strokes, samples, p, canvas.clientWidth, canvas.clientHeight, canvasScale(canvas));
         paintPage(canvas, page);
-        drawLasso(lasso.points);
-        event.preventDefault();
-        return;
       }
-      if (erasing) {
-        eraseAtPoint(point(event));
-        event.preventDefault();
-        return;
+
+      function move(next) {
+        if (fingerPan) {
+          pagesHost.scrollLeft = origin.left + origin.x - next.clientX;
+          pagesHost.scrollTop = origin.top + origin.y - next.clientY;
+          return;
+        }
+        const p = point(next, previous.pressure);
+        if (lasso) {
+          lasso.push(p);
+          paintPage(canvas, page);
+          drawLasso(lasso);
+        } else if (erasing) {
+          erase([previous, p], p);
+        } else {
+          traceInk(draft.points, previous, p, canvas.getBoundingClientRect());
+          paintPage(canvas, page, draft);
+        }
+        previous = p;
       }
-      if (!draft) return;
-      const box = canvas.getBoundingClientRect();
-      const next = point(event);
-      // traceInk mutates draft.points in place and returns the new "previous" point.
-      draft.last = traceInk(draft.points, draft.last, next, { width: box.width, height: box.height });
-      paintPage(canvas, page, draft);
+
+      function finish(cancelled, lastEvent) {
+        input = null;
+        if (!fingerPan) {
+          if (cancelled) page.strokes = before;
+          else if (lasso?.length >= 3) page.strokes = eraseInsidePartial(before, lasso, noteTools.eraser.markerOnly);
+          else if (draft) {
+            if (lastEvent) traceInk(draft.points, previous, point(lastEvent, previous.pressure), canvas.getBoundingClientRect(), true);
+            page.strokes = [...before, draft];
+          }
+          if (page.strokes !== before) {
+            rememberInk(page, before);
+            scheduleSave();
+            syncRemove(page, canvas.closest('.note-page'));
+          }
+          paintPage(canvas, page);
+        }
+        if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      }
+
+      input = { id, stylus, move, finish };
+      canvas.setPointerCapture(id);
+      if (!fingerPan) {
+        lastPage = page;
+        lastCanvas = canvas;
+        if (erasing && !lasso) erase([start], start);
+        if (draft) paintPage(canvas, page, draft);
+      }
       event.preventDefault();
     };
-    const end = (event) => {
-      if (lasso) {
-        const path = lasso.points;
-        lasso = null;
-        if (path.length >= 3) {
-          page.strokes = eraseInsidePartial(page.strokes, path, noteTools.eraser.markerOnly);
-          paintPage(canvas, page);
-          scheduleSave();
-          syncRemove(page, canvas.closest('.note-page'));
-        }
-        if (event && canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-        return;
-      }
-      erasing = false;
-      if (!draft) {
-        if (event && canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-        return;
-      }
-      const finished = draft;
-      draft = null;
-      if (finished.points.length) {
-        undos.push(page.strokes.map((stroke) => ({ ...stroke, points: [...stroke.points] })));
-        if (undos.length > 40) undos.shift();
-        page.strokes = [...page.strokes, finished];
-        scheduleSave();
-        syncRemove(page, canvas.closest('.note-page'));
-      }
-      paintPage(canvas, page);
-      if (event && canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+
+    canvas.onpointermove = (event) => {
+      if (input?.id !== event.pointerId) return;
+      input.move(event);
+      event.preventDefault();
     };
-    canvas.onpointerup = end;
-    canvas.onpointercancel = end;
-    canvas.onlostpointercapture = () => end(null);
+    canvas.onpointerup = (event) => {
+      if (input?.id === event.pointerId) input.finish(false, event);
+    };
+    canvas.onpointercancel = canvas.onlostpointercapture = (event) => {
+      if (input?.id === event.pointerId) input.finish(true);
+    };
   }
 
   function appendPage() {
@@ -347,6 +391,7 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     pagesHost.children[index]?.remove();
     if (lastPage === page) { lastPage = null; lastCanvas = null; }
     undos = [];
+    byId('note-undo').disabled = true;
     // Deleting a page shortens the list while the viewport may still be at the
     // bottom; block the scroll-driven grow for a moment so the page does not
     // reappear immediately.
@@ -357,8 +402,165 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
 
   // --- page items (images / text boxes) --------------------------------------
   function applyTextStyle(body, item) {
-    body.style.fontSize = `${Math.round((item.size ?? 0.028) * 1000) / 10}vh`;
+    body.style.setProperty('--text-size', String(item.size ?? 0.028));
     if (item.color) body.style.color = item.color;
+  }
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[char]));
+  }
+
+  // Renders $...$ (inline) and $$...$$ (display) with KaTeX; plain text is escaped.
+  function renderNoteLatex(source) {
+    const pattern = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
+    let html = '';
+    let index = 0;
+    let match;
+    const displayTex = [];
+    while ((match = pattern.exec(source))) {
+      html += escapeHtml(source.slice(index, match.index)).replace(/\n/g, '<br>');
+      const tex = match[1] ?? match[2];
+      const display = match[1] !== undefined;
+      try {
+        html += katex.renderToString(tex, { displayMode: display, throwOnError: false, output: 'html' });
+        if (display) displayTex.push(tex);
+      } catch {
+        html += escapeHtml(match[0]);
+      }
+      index = match.index + match[0].length;
+    }
+    html += escapeHtml(source.slice(index)).replace(/\n/g, '<br>');
+    return { html, displayTex };
+  }
+
+  // Heuristic: a line that is mostly math (few CJK chars but has LaTeX marks)
+  // is rendered as one formula, with its Chinese words wrapped in \text{}.
+  function looksMath(line) {
+    const cjk = (line.match(/[\u4e00-\u9fff]/g) || []).length;
+    if (cjk / Math.max(1, line.length) >= 0.45) return false;
+    return /\\[a-zA-Z]+|[\^_]|[∫∑∏√π∞≈≤≥≠±×÷]/.test(line) || /[=<>]\s*\S/.test(line);
+  }
+
+  function renderMixedLatex(source) {
+    const displayTex = [];
+    const html = source.split('\n').map((line) => {
+      if (!line.trim()) return '';
+      if (looksMath(line)) {
+        const tex = line.replace(/[\u4e00-\u9fff]+/g, (word) => `\\text{${word}}`);
+        try {
+          const rendered = katex.renderToString(tex, { displayMode: true, throwOnError: true, output: 'html' });
+          displayTex.push(tex);
+          return rendered;
+        } catch { /* fall through to plain text */ }
+      }
+      return escapeHtml(line);
+    }).join('<br>');
+    return { html, displayTex };
+  }
+
+  // Finds the first occurrence of `char` at brace depth 0 (ignores \{ escapes).
+  function topLevelIndex(tex, char) {
+    let depth = 0;
+    for (let i = 0; i < tex.length; i++) {
+      const c = tex[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') depth--;
+      else if (c === char && depth === 0) return i;
+    }
+    return -1;
+  }
+
+  // Math does not reflow, so an over-wide formula is broken at its top-level "="
+  // into a two-row aligned block. Returns null when that is not possible.
+  function wrapLongFormula(tex) {
+    if (/\\begin\{/.test(tex)) return null;
+    const index = topLevelIndex(tex, '=');
+    if (index <= 0) return null;
+    const left = tex.slice(0, index).trim();
+    const right = tex.slice(index).trim();
+    if (!left || right.length < 2) return null;
+    return `\\begin{aligned} ${left} \\\\ ${right} \\end{aligned}`;
+  }
+
+  // Paints rendered HTML and, once laid out, re-wraps any display formula that
+  // actually overflows the box (breaking it at its top-level "=").
+  function paintRichBody(body, result) {
+    body.innerHTML = result.html;
+    const displayTex = result.displayTex || [];
+    requestAnimationFrame(() => {
+      const width = body.clientWidth;
+      if (!width) return;
+      const displays = [...body.querySelectorAll('.katex-display')];
+      displays.forEach((el, i) => {
+        if (!displayTex[i]) return;
+        // .katex-display is a block, so its offsetWidth always equals the box
+        // width. Measure the inline formula inside to get the natural width.
+        const inner = el.querySelector('.katex');
+        const natural = Math.max(el.scrollWidth, inner ? inner.scrollWidth : 0);
+        if (natural <= width + 2) return;
+        const wrapped = wrapLongFormula(displayTex[i]);
+        try {
+          if (wrapped) el.outerHTML = katex.renderToString(wrapped, {
+            displayMode: true, throwOnError: true, output: 'html',
+          });
+        } catch { /* Size the original formula if it could not be wrapped. */ }
+        requestAnimationFrame(() => {
+          const box = body.clientWidth;
+          if (!box) return;
+          const line = body.querySelectorAll('.katex-display')[i];
+          const formula = line?.querySelector('.katex');
+          if (formula && formula.scrollWidth > box + 2) {
+            formula.style.transformOrigin = 'left top';
+            formula.style.transform = `scale(${box / formula.scrollWidth})`;
+            line.style.textAlign = 'left';
+          }
+        });
+      });
+    });
+  }
+
+  function paintFormula(body, tex) {
+    let html;
+    try {
+      html = katex.renderToString(tex, { displayMode: true, throwOnError: true, output: 'html' });
+    } catch {
+      body.textContent = tex;
+      return;
+    }
+    paintRichBody(body, { html, displayTex: [tex] });
+  }
+
+  // Copy/paste from OCR or web pages drags in zero-width characters that KaTeX
+  // rejects (U+2061 function application, U+2062 invisible times, ...).
+  function cleanTex(text) {
+    return String(text).replace(/[\u200b-\u200f\u2060-\u2064\ufeff]/g, '');
+  }
+
+  function renderTextBody(body, item) {
+    const source = cleanTex(item.text || '');
+    if (!source) {
+      body.textContent = '';
+      return;
+    }
+    // Explicit markers win: $...$ inline, $$...$$ display.
+    if (source.includes('$')) {
+      paintRichBody(body, renderNoteLatex(source));
+      return;
+    }
+    // A whole box of pure LaTeX (commands, no CJK) is rendered as one formula.
+    if (/\\[a-zA-Z]+/.test(source) && !/[\u4e00-\u9fff]/.test(source)) {
+      paintFormula(body, source);
+      return;
+    }
+    // Mixed Chinese + formula text without $ markers.
+    if (/\\[a-zA-Z]+|[\^_]|[∫∑∏√π∞≈≤≥≠±×÷]/.test(source)) {
+      paintRichBody(body, renderMixedLatex(source));
+      return;
+    }
+    body.textContent = source;
   }
 
   function removeItem(item) {
@@ -440,18 +642,24 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
       const dx = (event.clientX - box.left) - (drag.startX - drag.startLeft);
       const dy = (event.clientY - box.top) - (drag.startY - drag.startTop);
       item.w = Math.min(0.95, Math.max(0.12, drag.w + dx / box.width));
-      // Text boxes resize freely; images keep their own aspect ratio (height auto).
-      if (item.type === 'text') {
-        item.h = Math.min(0.9, Math.max(0.04, drag.h + dy / box.height));
-      }
+      // Both images and text boxes resize freely on both axes.
+      item.h = Math.min(0.9, Math.max(0.04, drag.h + dy / box.height));
       paintItemPosition(element, item);
       event.preventDefault();
     });
     const finish = (event) => {
       if (!drag) return;
+      const resized = drag.w !== item.w || drag.h !== item.h;
       drag = null;
       scheduleSave();
       if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+      // Re-measure formulas after a resize so line wrapping follows the new width.
+      if (resized && item.type === 'text') {
+        const body = element.querySelector('.note-item-body');
+        if (body && body.contentEditable === 'false') {
+          requestAnimationFrame(() => renderTextBody(body, item));
+        }
+      }
     };
     handle.addEventListener('pointerup', finish);
     handle.addEventListener('pointercancel', finish);
@@ -463,18 +671,22 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     element.dataset.itemId = item.id;
     const body = document.createElement(item.type === 'image' ? 'img' : 'div');
     body.className = 'note-item-body';
+    body.__noteItem = item;
     if (item.type === 'image') {
       body.src = item.src;
       body.alt = item.alt || '课本截图';
       body.draggable = false;
     } else {
-      body.contentEditable = 'true';
+      body.contentEditable = 'false';
       body.spellcheck = false;
       body.dataset.placeholder = '请输入文本';
-      body.textContent = item.text || '';
       applyTextStyle(body, item);
-      body.addEventListener('input', () => {
-        item.text = body.textContent;
+      renderTextBody(body, item);
+      body.addEventListener('blur', () => {
+        const source = body.textContent ?? '';
+        item.text = source;
+        body.contentEditable = 'false';
+        renderTextBody(body, item);
         scheduleSave();
       });
     }
@@ -514,8 +726,9 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     editingItem = null;
   }, true);
 
-  function beginTextEdit(body) {
+  function beginTextEdit(body, item) {
     body.contentEditable = 'true';
+    body.textContent = item?.text || '';
     body.focus();
     const range = document.createRange();
     range.selectNodeContents(body);
@@ -539,69 +752,82 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
       // preventDefault below suppresses the browser's own dblclick.
       if (double) {
         setEditing(element);
-        if (body?.isContentEditable) beginTextEdit(body);
+        if (item.type === 'text') beginTextEdit(body, item);
         event.preventDefault();
         return;
       }
       if (event.detail >= 2) return;
+      // While the text box is being edited, a press inside it places the caret
+      // instead of starting a drag. Drag it after leaving the edit state.
+      if (body?.contentEditable === 'true' && event.target.closest('.note-item-body')) return;
       const page = element.closest('.note-page');
       const box = page?.getBoundingClientRect();
       drag = {
         id: event.pointerId, startX: event.clientX, startY: event.clientY,
         startLeft: box?.left ?? 0, startTop: box?.top ?? 0,
-        x: item.x, y: item.y, moved: false,
+        x: item.x, y: item.y, dx: 0, dy: 0, moved: false,
       };
       element.setPointerCapture(event.pointerId);
       event.preventDefault();
     });
     element.addEventListener('pointermove', (event) => {
       if (!drag || drag.id !== event.pointerId) return;
-      if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
-      drag.moved = true;
-      element.classList.add('dragging');
-      // Allow dragging an item onto another page. Keep the element where it
-      // visually is (map its rect into the target page) so it never teleports.
-      const stack = document.elementsFromPoint(event.clientX, event.clientY);
-      const targetPage = stack
-        .map((entry) => entry.closest?.('.note-page'))
-        .find((page) => page && !page.contains(element));
-      if (targetPage && !targetPage.contains(element)) {
-        const targetIndex = [...pagesHost.children].indexOf(targetPage);
-        const toPage = active.pages[targetIndex];
-        const fromPage = active.pages.find((candidate) => (candidate.items || []).some((entry) => entry.id === item.id));
-        if (toPage && fromPage && fromPage !== toPage) {
-          const elementBox = element.getBoundingClientRect();
-          fromPage.items = fromPage.items.filter((entry) => entry.id !== item.id);
-          toPage.items ||= [];
-          toPage.items.push(item);
-          targetPage.querySelector('.note-items')?.append(element);
-          const box = targetPage.getBoundingClientRect();
-          item.x = Math.min(1 - item.w, Math.max(0, (elementBox.left - box.left) / box.width));
-          item.y = Math.min(0.94, Math.max(0, (elementBox.top - box.top) / box.height));
-          paintItemPosition(element, item);
-          event.preventDefault();
-          return;
-        }
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        element.classList.add('dragging');
       }
-      const page = element.closest('.note-page');
-      if (!page) return;
-      const box = page.getBoundingClientRect();
-      // Offsets relative to the page rect keep the item stable while the pane
-      // scrolls under the pointer mid-drag.
-      const dx = (event.clientX - box.left) - (drag.startX - drag.startLeft);
-      const dy = (event.clientY - box.top) - (drag.startY - drag.startTop);
-      item.x = Math.min(1 - item.w, Math.max(0, drag.x + dx / box.width));
-      item.y = Math.min(0.94, Math.max(0, drag.y + dy / box.height));
-      paintItemPosition(element, item);
+      drag.dx = dx;
+      drag.dy = dy;
+      // Visual-only transform keeps the drag on the GPU; the final position is
+      // committed on pointerup so we never trigger layout each frame.
+      element.style.transform = `translate(${dx}px, ${dy}px)`;
       event.preventDefault();
     });
     const finish = (event) => {
       if (!drag || drag.id !== event.pointerId) return;
       const moved = drag.moved;
+      const { dx, dy, x, y, startX, startY } = drag;
       drag = null;
       element.classList.remove('dragging');
-      if (moved) scheduleSave();
+      element.style.transform = '';
       if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId);
+      if (!moved || !active) return;
+
+      const fromPage = active.pages.find((candidate) =>
+        (candidate.items || []).some((entry) => entry.id === item.id));
+      let pageEl = element.closest('.note-page');
+      const stack = document.elementsFromPoint(startX + dx, startY + dy);
+      const targetPage = stack
+        .map((entry) => entry.closest?.('.note-page'))
+        .find((page) => page && page !== pageEl);
+
+      if (targetPage && fromPage) {
+        const targetIndex = [...pagesHost.children].indexOf(targetPage);
+        const toPage = active.pages[targetIndex];
+        if (toPage && toPage !== fromPage) {
+          fromPage.items = fromPage.items.filter((entry) => entry.id !== item.id);
+          toPage.items ||= [];
+          toPage.items.push(item);
+          targetPage.querySelector('.note-items')?.append(element);
+          pageEl = targetPage;
+          // Centre the item under the pointer on the new page.
+          const box = targetPage.getBoundingClientRect();
+          item.x = Math.min(1 - item.w, Math.max(0, (startX + dx - box.left) / box.width - item.w / 2));
+          item.y = Math.min(0.94, Math.max(0, (startY + dy - box.top) / box.height - (item.h || 0.1) / 2));
+        }
+      }
+      if (pageEl && !targetPage) {
+        const box = pageEl.getBoundingClientRect();
+        item.x = Math.min(1 - item.w, Math.max(0, x + dx / box.width));
+        item.y = Math.min(0.94, Math.max(0, y + dy / box.height));
+      } else if (pageEl && targetPage) {
+        // Already positioned against the target page above.
+      }
+      paintItemPosition(element, item);
+      scheduleSave();
     };
     element.addEventListener('pointerup', finish);
     element.addEventListener('pointercancel', finish);
@@ -651,6 +877,8 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     const canvas = document.createElement('canvas');
     canvas.className = 'note-ink';
     canvas.setAttribute('aria-label', '笔记手写画布');
+    element.dataset.noteSelect = String(mode === 'select');
+    if (mode === 'select') canvas.style.pointerEvents = 'none';
     element.append(layer, canvas);
     renderItems(page, layer);
     const size = () => {
@@ -661,6 +889,8 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
       if (width > 0 && height > 0 && element.style.height !== `${height}px`) {
         element.style.height = `${height}px`;
       }
+      // Text items scale with the page width (pinch zoom), not the viewport.
+      if (width > 0) element.style.setProperty('--page-width', `${width}px`);
       sizeCanvas(canvas);
       paintPage(canvas, page);
     };
@@ -685,6 +915,7 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
   function renderPages() {
     if (!active) return;
     pagesHost.replaceChildren(...active.pages.map((page) => makePage(page)));
+    lastCanvas = pagesHost.children[active.pages.indexOf(lastPage)]?.querySelector('.note-ink') || null;
     pagesHost.scrollTop = 0;
   }
 
@@ -700,23 +931,30 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
   for (const button of board.querySelectorAll('[data-note-tool]')) {
     button.onclick = (event) => noteTools.select(button.dataset.noteTool, event);
   }
-  const undoButton = document.getElementById('note-undo');
-  if (undoButton) undoButton.onclick = () => {
-    const previous = undos.pop();
-    if (!previous || !lastPage || !lastCanvas) return;
-    lastPage.strokes = previous;
-    paintPage(lastCanvas, lastPage);
-    scheduleSave();
-    syncRemove(lastPage, lastCanvas.closest('.note-page'));
+  const undoButton = byId('note-undo');
+  undoButton.onclick = () => {
+    stopInkInput();
+    const entry = undos.pop();
+    if (!entry) return;
+    const index = active.pages.indexOf(entry.page);
+    const canvas = pagesHost.children[index]?.querySelector('.note-ink');
+    if (canvas) {
+      entry.page.strokes = entry.before;
+      paintPage(canvas, entry.page);
+      scheduleSave();
+      syncRemove(entry.page, canvas.closest('.note-page'));
+    }
+    undoButton.disabled = !undos.length;
   };
 
   function clearCurrentPage() {
+    stopInkInput();
     if (!lastPage || !lastCanvas) {
       notify('先在页面上写几笔，再清空。');
       return;
     }
     if (!lastPage.strokes.length) return;
-    undos.push(lastPage.strokes.map((stroke) => ({ ...stroke, points: [...stroke.points] })));
+    rememberInk(lastPage, lastPage.strokes);
     lastPage.strokes = [];
     paintPage(lastCanvas, lastPage);
     scheduleSave();
@@ -733,7 +971,7 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
   if (pickClose) pickClose.onclick = () => { if (pickLayer) pickLayer.hidden = true; };
 
   function insertImage(src) {
-    addItem({ id: newId(), type: 'image', src, x: 0.08, y: 0.08, w: 0.5 });
+    addItem({ id: newId(), type: 'image', src, x: 0.08, y: 0.08, w: 0.5, h: 0.36 });
     notify('已插入截图，切到「选择」可拖动位置。');
   }
 
@@ -769,13 +1007,58 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     const captured = await captureSelection?.();
     if (captured?.image) { insertImage(captured.image); return; }
     const images = (await snapshots?.()) || [];
-    if (!images.length) {
-      notify('左侧还没有截图引用，请先在课本上框选，或点「添加整页截图」。');
-      return;
-    }
     renderPick(images, '插入哪张截图？', (item) => insertImage(item.image));
     if (pickLayer) pickLayer.hidden = false;
   };
+
+  // Pick an existing picture (e.g. a tablet screenshot from the gallery).
+  function readImageFile(file, maxSide = 1600) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        try {
+          const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(image.width * scale));
+          canvas.height = Math.max(1, Math.round(image.height * scale));
+          canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.9));
+        } catch (error) {
+          reject(error);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('图片读取失败'));
+      };
+      image.src = url;
+    });
+  }
+
+  const pickLocal = byId('note-pick-local');
+  const pickFile = byId('note-pick-file');
+  if (pickLocal && pickFile) {
+    pickLocal.onclick = () => pickFile.click();
+    pickFile.onchange = async () => {
+      const file = pickFile.files?.[0];
+      pickFile.value = '';
+      if (!file) return;
+      if (!file.type.startsWith('image/')) {
+        notify('请选择图片文件。');
+        return;
+      }
+      try {
+        const dataUrl = await readImageFile(file);
+        if (pickLayer) pickLayer.hidden = true;
+        insertImage(dataUrl);
+      } catch (error) {
+        notify(`插入图片失败：${error.message}`);
+      }
+    };
+  }
 
   // Quotes collected from the chat pane (right-side text selection).
   const insertQuoteButton = byId('note-insert-quote');
@@ -794,10 +1077,11 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
 
   const insertTextButton = byId('note-insert-text');
   if (insertTextButton) insertTextButton.onclick = () => {
-    const page = lastPage || active?.pages[0];
+    const page = visiblePage();
     if (!page) return;
+    setTool('select');
     addItem({ id: newId(), type: 'text', text: '', x: 0.08, y: 0.1, w: 0.6, h: 0.08, size: 0.028 });
-    notify('已添加文本框，直接输入文字；切到「选择」可拖动。');
+    notify('已添加文本框，双击输入文字。');
   };
 
   // --- PDF export ------------------------------------------------------------
@@ -869,7 +1153,26 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     });
   }
 
-  async function renderPageCanvas(page, width = 1240) {
+  async function renderNoteFormula(item, width) {
+    const frame = document.createElement('div');
+    frame.className = 'note-item-text';
+    frame.style.cssText = `position:fixed;left:-10000px;top:0;width:${Math.ceil(item.w * width)}px;--page-width:${width}px;`;
+    const body = document.createElement('div');
+    body.className = 'note-item-body';
+    applyTextStyle(body, item);
+    frame.append(body);
+    document.body.append(frame);
+    try {
+      renderTextBody(body, item);
+      if (!body.querySelector('.katex')) return null;
+      const { toCanvas } = await import('html-to-image');
+      await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return await toCanvas(body, { pixelRatio: 1 });
+    } finally { frame.remove(); }
+  }
+
+  async function renderPageCanvas(page, background, width = 1240) {
     const height = Math.round(width * 297 / 210);
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -877,17 +1180,22 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, width, height);
-    drawBackground(ctx, width, height, active.background);
+    drawBackground(ctx, width, height, background);
     for (const item of page.items || []) {
       if (item.type === 'image') {
         try {
           const image = await loadImage(item.src);
           const w = item.w * width;
-          const h = w * (image.height / image.width);
+          const h = item.h ? item.h * height : w * (image.height / image.width);
           ctx.drawImage(image, item.x * width, item.y * height, w, h);
         } catch { /* skip broken image */ }
       } else {
-        const fontPx = Math.max(8, (item.size ?? 0.028) * height);
+        const rendered = await renderNoteFormula(item, width);
+        if (rendered) {
+          ctx.drawImage(rendered, item.x * width, item.y * height);
+          continue;
+        }
+        const fontPx = Math.max(8, (item.size ?? 0.028) * width);
         ctx.fillStyle = item.color || '#242622';
         ctx.font = `${fontPx}px "Noto Sans SC", "Microsoft YaHei", sans-serif`;
         ctx.textBaseline = 'top';
@@ -910,28 +1218,23 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
   const exportPdfButton = byId('note-export-pdf');
   if (exportPdfButton) exportPdfButton.onclick = async () => {
     if (!active) return;
+    const { title, background, pages } = structuredClone(active);
     exportPdfButton.disabled = true;
     try {
       const { PDFDocument } = await import('pdf-lib');
       const pdf = await PDFDocument.create();
       const A4 = [595.28, 841.89];
-      for (const page of active.pages) {
-        const canvas = await renderPageCanvas(page);
+      for (const page of pages) {
+        const canvas = await renderPageCanvas(page, background);
         const image = await pdf.embedPng(canvas.toDataURL('image/png'));
         const pdfPage = pdf.addPage(A4);
         pdfPage.drawImage(image, { x: 0, y: 0, width: A4[0], height: A4[1] });
       }
       const bytes = await pdf.save();
       const blob = new Blob([bytes], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${(active.title || '笔记').replace(/[\\/:*?"<>|]/g, '_')}.pdf`;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-      notify(`已导出 ${active.pages.length} 页 PDF。`);
+      const filename = `${(title || '笔记').replace(/[\\/:*?"<>|]/g, '_')}.pdf`;
+      const { savePdfOnDevice } = await import('./pdf-export.js');
+      if (await savePdfOnDevice(blob, filename)) notify(`已导出 ${pages.length} 页 PDF。`);
     } catch (error) {
       notify(`导出失败：${error?.message || '未知错误'}`);
     } finally {
@@ -954,6 +1257,7 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     lastPage = null;
     lastCanvas = null;
     undos = [];
+    byId('note-undo').disabled = true;
     suppressGrowUntil = performance.now() + 600;
     renderPages();
     renderList();
@@ -1000,11 +1304,17 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     openButton?.setAttribute('aria-expanded', 'true');
     titleLabel.textContent = active.title;
     if (backgroundSelect) backgroundSelect.value = active.background || 'lined';
+    // Restore the last used tool (await the read so a stale async callback cannot
+    // overwrite the value the user just picked).
     renderPages();
+    const savedTool = await readState('noteTool').catch(() => null);
+    setTool(['pen', 'marker', 'eraser', 'select'].includes(savedTool) ? savedTool : 'pen');
     renderList();
   }
 
   async function close() {
+    stopInkInput();
+    saveState('noteTool', mode).catch(() => {});
     board.hidden = true;
     opened = false;
     openButton?.setAttribute('aria-expanded', 'false');
@@ -1013,12 +1323,14 @@ export function installNoteBoard({ notify, onInkInput, snapshots, captureSelecti
     await flushSave();
   }
 
-  if (openButton) openButton.onclick = () => { onInkInput?.(); open(); };
+  if (openButton) openButton.onclick = open;
   if (closeButton) closeButton.onclick = () => { close(); openButton?.focus(); };
 
   return {
     open,
     close,
+    setTool,
+    stopInkInput,
     toggle: () => (opened ? close() : open()),
   };
 }

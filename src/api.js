@@ -18,6 +18,32 @@ export function getConnections() {
   return settings;
 }
 
+export async function convertOfficeFile(file, extension) {
+  const authHeaders = settings.access ? { 'X-Teach-Code': settings.access } : {};
+  const start = await appRequest(`/api/convert?ext=${encodeURIComponent(extension)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', ...authHeaders },
+    body: file,
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!start.ok) throw new ApiError(await start.json().catch(() => ({})));
+  const { id } = await start.json();
+  if (!id) throw new ApiError({ error: '转换任务创建失败。' });
+  const deadline = Date.now() + 13 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const response = await appRequest(`/api/convert/${id}`, {
+      headers: authHeaders, cache: 'no-store', signal: AbortSignal.timeout(30000),
+    });
+    if (response.ok && response.headers.get('content-type')?.includes('application/pdf')) {
+      const blob = await response.blob();
+      return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.pdf', { type: 'application/pdf' });
+    }
+    if (!response.ok) throw new ApiError(await response.json().catch(() => ({})));
+  }
+  throw new ApiError({ error: '转换超时，请稍后重试。' });
+}
+
 export async function getConfiguration() {
   const response = await appRequest('/api/config', {
     headers: settings.access ? { 'X-Teach-Code': settings.access } : {},
