@@ -32,7 +32,13 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
       stopInkInput();
       const [a, b] = event.touches;
       const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-      pinchState = { distance: distance || 1, zoom: noteZoom };
+      // Two fingers also pan the note stack; remember where the gesture began so
+      // a finger-pen user can move the page without switching tools.
+      pinchState = {
+        distance: distance || 1, zoom: noteZoom,
+        midX: (a.clientX + b.clientX) / 2, midY: (a.clientY + b.clientY) / 2,
+        scrollTop: pagesHost.scrollTop, scrollLeft: pagesHost.scrollLeft,
+      };
     }, { passive: true });
     pagesHost.addEventListener('touchmove', (event) => {
       if (!pinchState || event.touches.length !== 2) return;
@@ -41,6 +47,10 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
       if (!distance) return;
       noteZoom = Math.min(3, Math.max(0.6, pinchState.zoom * distance / pinchState.distance));
       applyNoteZoom();
+      const midX = (a.clientX + b.clientX) / 2;
+      const midY = (a.clientY + b.clientY) / 2;
+      pagesHost.scrollTop = pinchState.scrollTop - (midY - pinchState.midY);
+      pagesHost.scrollLeft = pinchState.scrollLeft - (midX - pinchState.midX);
       event.preventDefault();
     }, { passive: false });
     const endPinch = (event) => {
@@ -71,6 +81,7 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
   let saveTimer = null;
   let lastPage = null;      // page that owns the most recent stroke/erase
   let lastCanvas = null;
+  let pendingLasso = null;   // { page, path, canvas } lasso awaiting confirmation
   let suppressGrowUntil = 0; // ignore auto-page growth right after a deletion
 
   const stopInkInput = () => input?.finish(true);
@@ -97,6 +108,8 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
   );
 
   function setTool(tool) {
+    // Switching tool abandons any unconfirmed lasso cut.
+    clearPendingLasso();
     if (mode !== tool) stopInkInput();
     mode = tool;
     for (const button of board.querySelectorAll('[data-note-tool]')) {
@@ -245,6 +258,39 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
     byId('note-undo').disabled = false;
   }
 
+  // Confirmation flow for the lasso eraser: the user must tap 「擦除」 in the
+  // note toolbar to actually cut. Any other action cancels the pending lasso.
+  function clearPendingLasso() {
+    if (!pendingLasso) return;
+    const pending = pendingLasso;
+    pendingLasso = null;
+    const confirmBar = byId('note-eraser-confirm');
+    if (confirmBar) confirmBar.hidden = true;
+    paintPage(pending.canvas, pending.page);
+  }
+
+  function confirmPendingLasso() {
+    const pending = pendingLasso;
+    if (!pending) return;
+    pendingLasso = null;
+    const confirmBar = byId('note-eraser-confirm');
+    if (confirmBar) confirmBar.hidden = true;
+    const before = pending.page.strokes;
+    pending.page.strokes = eraseInsidePartial(before, pending.path, noteTools.eraser.markerOnly);
+    if (pending.page.strokes !== before) {
+      rememberInk(pending.page, before);
+      scheduleSave();
+      syncRemove(pending.page, pending.canvas.closest('.note-page'));
+    }
+    paintPage(pending.canvas, pending.page);
+  }
+
+  const lassoConfirm = byId('note-eraser-confirm');
+  if (lassoConfirm) {
+    lassoConfirm.querySelector('[data-lasso="confirm"]').onclick = confirmPendingLasso;
+    lassoConfirm.querySelector('[data-lasso="cancel"]').onclick = clearPendingLasso;
+  }
+
   function bindInk(canvas, page) {
     const point = (event, fallback = .5) => {
       const box = canvas.getBoundingClientRect();
@@ -321,18 +367,34 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
       function finish(cancelled, lastEvent) {
         input = null;
         if (!fingerPan) {
-          if (cancelled) page.strokes = before;
-          else if (lasso?.length >= 3) page.strokes = eraseInsidePartial(before, lasso, noteTools.eraser.markerOnly);
-          else if (draft) {
+          if (lasso?.length >= 3 && !cancelled) {
+            // Keep the outline visible; only erase after an explicit confirmation
+            // from the note toolbar (see note-eraser-confirm).
+            page.strokes = before;
+            pendingLasso = { page, path: lasso.slice(), canvas };
+            paintPage(canvas, page);
+            drawLasso(lasso);
+            const confirm = byId('note-eraser-confirm');
+            if (confirm) confirm.hidden = false;
+            notify('已圈出要擦除的区域，点「擦除」确认，或点「取消」。');
+          } else if (cancelled) {
+            page.strokes = before;
+            paintPage(canvas, page);
+          } else if (draft) {
             if (lastEvent) traceInk(draft.points, previous, point(lastEvent, previous.pressure), canvas.getBoundingClientRect(), true);
             page.strokes = [...before, draft];
-          }
-          if (page.strokes !== before) {
-            rememberInk(page, before);
+            if (page.strokes !== before) rememberInk(page, before);
             scheduleSave();
             syncRemove(page, canvas.closest('.note-page'));
+            paintPage(canvas, page);
+          } else {
+            if (page.strokes !== before) {
+              rememberInk(page, before);
+              scheduleSave();
+              syncRemove(page, canvas.closest('.note-page'));
+            }
+            paintPage(canvas, page);
           }
-          paintPage(canvas, page);
         }
         if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
       }
@@ -342,6 +404,7 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
       if (!fingerPan) {
         lastPage = page;
         lastCanvas = canvas;
+        if (pendingLasso) clearPendingLasso();
         if (erasing && !lasso) erase([start], start);
         if (draft) paintPage(canvas, page, draft);
       }
@@ -856,6 +919,27 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
     return best || active.pages[0];
   }
 
+  // Where to drop a new item: centre of the part of the page the user can see,
+  // so an insert right after pressing the button lands under their eyes.
+  function visibleDrop(w, h) {
+    const page = visiblePage();
+    if (!page) return { x: 0.5 - w / 2, y: 0.5 - h / 2 };
+    const index = active.pages.indexOf(page);
+    const element = pagesHost.children[index];
+    if (!element) return { x: 0.5 - w / 2, y: 0.5 - h / 2 };
+    const pageBox = element.getBoundingClientRect();
+    const hostBox = pagesHost.getBoundingClientRect();
+    const coverTop = Math.max(pageBox.top, hostBox.top);
+    const coverBottom = Math.min(pageBox.bottom, hostBox.bottom);
+    const visible = pageBox.height ? Math.max(0, coverBottom - coverTop) / pageBox.height : 0;
+    const centreY = pageBox.height ? ((coverTop + coverBottom) / 2 - pageBox.top) / pageBox.height : 0.5;
+    const yCentre = visible > 0.15 ? centreY : 0.5;
+    return {
+      x: Math.max(0.02, Math.min(0.98 - w, 0.5 - w / 2)),
+      y: Math.max(0.02, Math.min(0.98 - h, yCentre - h / 2)),
+    };
+  }
+
   function addItem(item) {
     const page = visiblePage();
     if (!page) return;
@@ -971,7 +1055,10 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
   if (pickClose) pickClose.onclick = () => { if (pickLayer) pickLayer.hidden = true; };
 
   function insertImage(src) {
-    addItem({ id: newId(), type: 'image', src, x: 0.08, y: 0.08, w: 0.5, h: 0.36 });
+    const w = 0.5;
+    const h = 0.36;
+    const at = visibleDrop(w, h);
+    addItem({ id: newId(), type: 'image', src, alt: '插入的图片', x: at.x, y: at.y, w, h });
     notify('已插入截图，切到「选择」可拖动位置。');
   }
 
@@ -1069,7 +1156,10 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
       return;
     }
     renderPick(quotes, '插入哪段摘录？', (item) => {
-      addItem({ id: newId(), type: 'text', text: item.text || '', x: 0.08, y: 0.1, w: 0.74, h: 0.14, size: 0.026 });
+      const w = 0.74;
+      const h = 0.14;
+      const at = visibleDrop(w, h);
+      addItem({ id: newId(), type: 'text', text: item.text || '', x: at.x, y: at.y, w, h, size: 0.026 });
       notify('已插入问答摘录，双击可编辑。');
     });
     if (pickLayer) pickLayer.hidden = false;
@@ -1080,7 +1170,10 @@ export function installNoteBoard({ notify, allowFingerInk, snapshots, captureSel
     const page = visiblePage();
     if (!page) return;
     setTool('select');
-    addItem({ id: newId(), type: 'text', text: '', x: 0.08, y: 0.1, w: 0.6, h: 0.08, size: 0.028 });
+    const w = 0.6;
+    const h = 0.08;
+    const at = visibleDrop(w, h);
+    addItem({ id: newId(), type: 'text', text: '', x: at.x, y: at.y, w, h, size: 0.028 });
     notify('已添加文本框，双击输入文字。');
   };
 

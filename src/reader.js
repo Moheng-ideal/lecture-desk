@@ -53,10 +53,14 @@ export class Reader {
       this.inkTools.select(button.dataset.tool, event);
     });
     byId('exit-selection').onclick = () => {
+      if (this.pendingLasso) { this.cancelLasso(); return; }
       this.setTool('read');
       this.reader.focus({ preventScroll: true });
     };
-    byId('use-selection').onclick = () => this.quoteSelection().catch(this.onError);
+    byId('use-selection').onclick = () => {
+      if (this.pendingLasso) { this.confirmLasso(); return; }
+      this.quoteSelection().catch(this.onError);
+    };
     byId('page-quote').onclick = () => this.quotePage().then(this.onQuote).catch(this.onError);
     byId('prev').onclick = () => this.setPage(this.page - 1).catch(this.onError);
     byId('next').onclick = () => this.setPage(this.page + 1).catch(this.onError);
@@ -124,7 +128,7 @@ export class Reader {
         const source = book.file ? { data: await book.file.arrayBuffer() } : { url: '/sample.pdf' };
         if (revision !== this.openRevision) return false;
         task = getDocument({ cMapUrl: '/pdf/cmaps/', cMapPacked: true,
-          standardFontDataUrl: '/pdf/fonts/', wasmUrl: '/pdf/wasm/', isEvalSupported: false, ...source });
+          standardFontDataUrl: '/pdf/fonts/', wasmUrl: '/pdf/wasm/', isEvalSupported: true, ...source });
         task.onPassword = (update, reason) => {
           const password = window.prompt(reason === 2 ? '密码错误，请重新输入 PDF 密码' : '请输入此 PDF 的密码');
           if (password) update(password);
@@ -483,6 +487,7 @@ export class Reader {
 
   setTool(tool) {
     if (this.pinch) this.endPinch();
+    this.pendingLasso = null;
     this.finishPointer(true);
     this.tool = tool;
     if (this.tool === 'pen' || this.tool === 'marker') this.lastPen = this.tool;
@@ -491,7 +496,7 @@ export class Reader {
     for (const button of byId('modes').querySelectorAll('button')) {
       button.setAttribute('aria-pressed', String(button.dataset.tool === tool));
     }
-    byId('selection-bar').hidden = tool !== 'select';
+    this.resetSelectionBar();
     this.onTool?.(tool);
     this.inkTools.sync();
   }
@@ -674,6 +679,24 @@ export class Reader {
   finishPointer(cancelled) {
     const active = this.pointer;
     if (!active) return;
+    const lasso = active.tool === 'eraser' && this.inkTools.eraser.mode === 'lasso';
+    if (lasso && !cancelled) {
+      // Keep the stroke visible until the user confirms; erase happens only
+      // after they tap 「擦除」 in the selection bar.
+      this.pointer = null;
+      if (this.inkFrame) cancelAnimationFrame(this.inkFrame);
+      this.inkFrame = null;
+      if (active.canvas.hasPointerCapture(active.id)) active.canvas.releasePointerCapture(active.id);
+      this.pendingLasso = { page: this.page, path: active.path.map((point) => ({ ...point })),
+        before: active.before, stylus: active.stylus };
+      byId('selection-bar').hidden = false;
+      byId('selection-note').textContent = '已圈出要擦除的区域，点「擦除」确认，或点「取消」（切走工具也会取消）。';
+      byId('use-selection').textContent = '擦除';
+      byId('exit-selection').textContent = '取消';
+      this.paint();
+      this.sync();
+      return;
+    }
     this.pointer = null;
     if (this.inkFrame) cancelAnimationFrame(this.inkFrame);
     this.inkFrame = null;
@@ -686,6 +709,40 @@ export class Reader {
     if (!cancelled && active.tool === 'eraser' && this.inkTools.eraser.returnToPen) this.setTool(this.lastPen || 'pen');
     this.paint();
     this.sync();
+  }
+
+  confirmLasso() {
+    const pending = this.pendingLasso;
+    if (!pending) return;
+    this.pendingLasso = null;
+    const strokes = pending.before || [];
+    this.pages[pending.page] = this.inkTools.erase(strokes, pending.path,
+      pending.path[pending.path.length - 1], this.ink.clientWidth, this.ink.clientHeight, this.zoom, pending.stylus);
+    if (this.pages[pending.page] !== strokes) this.remember(strokes);
+    this.resetSelectionBar();
+    this.paint();
+    this.sync();
+    if (this.inkTools.eraser.returnToPen) this.setTool(this.lastPen || 'pen');
+  }
+
+  cancelLasso() {
+    if (!this.pendingLasso) return;
+    this.pendingLasso = null;
+    this.resetSelectionBar();
+    this.paint();
+    this.sync();
+  }
+
+  resetSelectionBar() {
+    const bar = byId('selection-bar');
+    if (this.tool === 'select') {
+      bar.hidden = false;
+      byId('use-selection').textContent = '添加截图';
+      byId('exit-selection').textContent = '退出选文';
+      byId('selection-note').textContent = scanMessage;
+    } else {
+      bar.hidden = true;
+    }
   }
 
   setBounds(a, b) {
@@ -790,7 +847,11 @@ export class Reader {
     const canvas = surface?.overlay;
     if (!canvas) return;
     const active = this.pointer;
-    if (!this.draft && active?.tool !== 'eraser') {
+    // After the lasso is released, keep drawing the pending outline until the
+    // user confirms or cancels it.
+    const pendingLasso = !active && this.pendingLasso && this.pendingLasso.page === this.page
+      ? this.pendingLasso : null;
+    if (!this.draft && active?.tool !== 'eraser' && !pendingLasso) {
       if (canvas.width) canvas.width = canvas.height = 0;
       return;
     }
@@ -811,7 +872,11 @@ export class Reader {
     ctx.lineWidth = 2 * scale;
     ctx.setLineDash([6 * scale, 4 * scale]);
     ctx.beginPath();
-    if (this.inkTools.eraser.mode === 'lasso') {
+    const outline = pendingLasso ? pendingLasso.path : null;
+    if (outline) {
+      for (const p of outline) ctx.lineTo(p.x * canvas.width, p.y * canvas.height);
+      ctx.closePath();
+    } else if (this.inkTools.eraser.mode === 'lasso') {
       for (const p of active.path) ctx.lineTo(p.x * canvas.width, p.y * canvas.height);
       ctx.closePath();
     } else {

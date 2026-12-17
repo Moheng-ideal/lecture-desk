@@ -2,10 +2,10 @@ import './styles.css';
 import { version } from '../package.json';
 import changelog from '../docs/CHANGELOG.md?raw';
 import { Reader } from './reader.js';
-import { listBooks, listRecords, newId, readState, removeBook, saveBook, saveRecord, saveState } from './storage.js';
+import { listBooks, listRecords, newId, readState, removeBook, removeRecord, saveBook, saveRecord, saveState } from './storage.js';
 import { getConfiguration, getConnections, saveConnections, sendPdfToFeishu, sendToFeishu, streamAnswer, suggestBookTitle, convertOfficeFile } from './api.js';
 import { formatDate, groupRecords, sourceLabel } from './records.js';
-import { loadDeepSeekKey, loadHermesConnection, rememberDeepSeekKey, rememberHermesConnection } from './credential-store.js';
+import { loadDeepSeekKey, loadHermesConnection, rememberDeepSeekKey, rememberHermesConnection, loadVisionKey, rememberVisionKey } from './credential-store.js';
 import { hermesEndpoint, matchesHermesPin, validHermesKey } from './hermes.js';
 import { installScrollThumb } from './scroll-thumb.js';
 import { installDividers, installToolPressFeedback } from './layout.js';
@@ -17,10 +17,12 @@ import { installAnswerShot } from './answer-shot.js';
 import { installTheme } from './theme.js';
 import { installVoice } from './voice.js';
 import { nativeApp } from './platform.js';
-import { CHAT_BUDGET, MAX_REFERENCES, currentReferences } from './excerpts.js';
+import { CHAT_BUDGET, MAX_REFERENCES, IMAGE_LIMIT, currentReferences } from './excerpts.js';
 import { bookFormat, formats } from './book-format.js';
 
 const $ = (id) => document.getElementById(id);
+// How many prior Q&A turns to replay as context (bounded by CHAT_BUDGET below).
+const HISTORY_TURNS = 20;
 const bailingPinHash = import.meta.env.VITE_HERMES_PIN_HASH || 'c5b389beb081fe1e43ae92e895deca086b4eed5cf9efc7b78eebbbc9dc75c3f0';
 const sample = { id: 'sample', title: '函数与图像', sample: true };
 const state = { book: sample, records: [], references: [], exports: [], config: {}, failed: null };
@@ -39,6 +41,7 @@ let changingBook;
 let importingBooks = false;
 let exportBusy = false;
 let savedKey;
+let savedVision = '';
 let savedHermes = { provider: 'default', hermes: { baseUrl: '', key: '' } };
 let credentialError = '';
 let hermesCredentialError = '';
@@ -48,12 +51,18 @@ const preferencesReady = readState('teachingPreferences').then((saved) => {
 }).catch(() => {});
 if (!nativeApp) {
   try { saveConnections({ ...getConnections(), access: localStorage.getItem('teachAccess') || '' }); } catch { /* Storage may be disabled. */ }
+  // Vision model choice is not secret, so plain localStorage is enough.
+  try { const savedModel = localStorage.getItem('visionModel'); if (savedModel) saveConnections({ ...getConnections(), visionModel: savedModel }); } catch { /* ignore */ }
 }
 const credentialsReady = Promise.all([
   loadDeepSeekKey().then((key) => {
     savedKey = key;
     saveConnections({ ...getConnections(), deepseek: key });
   }).catch((error) => { credentialError = error.message; }),
+  loadVisionKey().then((vision) => {
+    savedVision = vision;
+    saveConnections({ ...getConnections(), vision });
+  }).catch((error) => { credentialError = credentialError || error.message; }),
   nativeApp && loadHermesConnection().then((connection) => {
     if (!connection) return;
     savedHermes = connection;
@@ -611,6 +620,19 @@ async function openSettings(section) {
   $('access-code').value = settings.access;
   $('deepseek-key').value = settings.deepseek;
   $('vision-key').value = settings.vision || '';
+  const modelSelect = $('vision-model');
+  if (modelSelect) {
+    const models = state.config.visionModels || ['glm-4v-flash', 'glm-4.6v'];
+    // Keep the option list in sync with the server without dropping a saved choice.
+    const wanted = settings.visionModel || state.config.defaultVisionModel || models[0];
+    for (const name of models) {
+      if (![...modelSelect.options].some((option) => option.value === name)) {
+        modelSelect.append(new Option(name, name));
+      }
+    }
+    modelSelect.value = [...modelSelect.options].some((option) => option.value === wanted) ? wanted : models[0];
+    $('vision-model-field').hidden = $('vision-field').hidden;
+  }
   status('credential-status', credentialError);
   $('feishu-id').value = settings.feishu.appId || '';
   $('feishu-secret').value = settings.feishu.secret || '';
@@ -722,7 +744,7 @@ async function saveBailing(event) {
 }
 
 function precedingTurns(question, references, preferences) {
-  const candidates = state.records.filter((record) => record.bookId === state.book.id).slice(-8).reverse();
+  const candidates = state.records.filter((record) => record.bookId === state.book.id).slice(-HISTORY_TURNS).reverse();
   const turns = [];
   const size = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
   let room = CHAT_BUDGET - 10000 - size({ question, references, preferences });
@@ -784,6 +806,14 @@ async function ask(question, references = state.references, { preserveDraft = fa
       answer = text;
       live.update(text);
     }, controller.signal);
+    // NK-GeniOS's SSE carries no finish_reason, so a hard token cut would end
+    // mid-sentence with no hint. Guess a truncation when a very long answer
+    // stops without terminal punctuation and tell the user how to continue.
+    const providerKey = getConnections().provider === 'hermes' ? '' : (getConnections().deepseek || '');
+    if (!providerKey.startsWith('sk-') && answer.length > 2500 &&
+        !/[。！？…；：」』）】"'\n]\s*$/.test(answer.trimEnd())) {
+      answer += '\n\n（回答可能已到单次输出上限被截断。回复「继续」可接着讲。）';
+    }
     record.answer = answer;
     state.records.push(record);
     $('record-count').textContent = state.records.length;
@@ -885,7 +915,24 @@ function openRecords() {
       body.append(...currentReferences(record.references, record.bookId, bookTitles).map(referenceDetails), answer);
       renderAnswer(answer, record.answer);
     });
-    row.append(label, detail);
+    // Delete one stored question/answer pair (also drops it from the chat pane).
+    const remove = button('删除', async () => {
+      if (!confirm('删除这条问答？删除后无法恢复。')) return;
+      try {
+        await removeRecord(record.id);
+      } catch (error) { failure(error); return; }
+      state.records = state.records.filter((item) => item.id !== record.id);
+      $('record-count').textContent = state.records.length;
+      row.remove();
+      if (state.book.id === record.bookId) displayThread();
+      resetExportDisplay();
+      feedback('已删除这条问答。');
+    }, 'quiet record-delete');
+    remove.setAttribute('aria-label', '删除这条问答');
+    const head = element('div', null, 'record-entry-head');
+    head.append(label, detail, remove);
+    // Keep the layout: label + details share the row, delete sits at the end.
+    row.append(head);
     return row;
   }
   $('record-list').replaceChildren(...groups.map((group) => {
@@ -1161,6 +1208,7 @@ $('settings-form').onsubmit = async (event) => {
     return;
   }
   const deepseek = trim('deepseek-key');
+  const vision = trim('vision-key');
   const submit = event.submitter;
   if (submit) submit.disabled = true;
   try {
@@ -1171,7 +1219,15 @@ $('settings-form').onsubmit = async (event) => {
         credentialError = '';
       } catch { credentialError = 'DeepSeek API Key 无法保存到本机，本次打开期间仍可使用。'; }
     }
-    saveConnections({ ...getConnections(), access: trim('access-code'), deepseek, vision: trim('vision-key'), feishu });
+    if (vision !== savedVision) {
+      try {
+        await rememberVisionKey(vision);
+        savedVision = vision;
+      } catch { credentialError = '视觉模型 API Key 无法保存到本机，本次打开期间仍可使用。'; }
+    }
+    const visionModel = $('vision-model')?.value || '';
+    try { localStorage.setItem('visionModel', visionModel); } catch { /* ignore */ }
+    saveConnections({ ...getConnections(), access: trim('access-code'), deepseek, vision, visionModel, feishu });
     teachingPreferences = { profile: trim('learner-profile'), mode: $('teacher-style-mode').value,
       style: trim('teacher-style') };
     const preferencesSaved = await saveState('teachingPreferences', teachingPreferences).then(() => true).catch(() => false);

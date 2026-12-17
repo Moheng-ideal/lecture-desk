@@ -1,6 +1,6 @@
 import { nativeApp } from './platform.js';
 
-let settings = { access: '', provider: 'default', deepseek: '', vision: '', hermes: { baseUrl: '', key: '' }, hermesPin: '', feishu: {} };
+let settings = { access: '', provider: 'default', deepseek: '', vision: '', visionModel: '', hermes: { baseUrl: '', key: '' }, hermesPin: '', feishu: {} };
 
 async function appRequest(path, options) {
   if (nativeApp) {
@@ -19,6 +19,9 @@ export function getConnections() {
 }
 
 export async function convertOfficeFile(file, extension) {
+  if (!settings.access) {
+    throw new ApiError({ error: '转换需要访问口令，请先在「设置」里填写口令。' });
+  }
   const authHeaders = settings.access ? { 'X-Teach-Code': settings.access } : {};
   const start = await appRequest(`/api/convert?ext=${encodeURIComponent(extension)}`, {
     method: 'POST',
@@ -29,17 +32,18 @@ export async function convertOfficeFile(file, extension) {
   if (!start.ok) throw new ApiError(await start.json().catch(() => ({})));
   const { id } = await start.json();
   if (!id) throw new ApiError({ error: '转换任务创建失败。' });
+  // Poll until the conversion finishes so no single request stays idle.
   const deadline = Date.now() + 13 * 60 * 1000;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    const response = await appRequest(`/api/convert/${id}`, {
-      headers: authHeaders, cache: 'no-store', signal: AbortSignal.timeout(30000),
-    });
+    const response = await appRequest(`/api/convert/${id}`, { headers: authHeaders, cache: 'no-store' });
     if (response.ok && response.headers.get('content-type')?.includes('application/pdf')) {
       const blob = await response.blob();
       return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.pdf', { type: 'application/pdf' });
     }
-    if (!response.ok) throw new ApiError(await response.json().catch(() => ({})));
+    if (response.status === 404 || response.status === 500) {
+      throw new ApiError(await response.json().catch(() => ({})));
+    }
   }
   throw new ApiError({ error: '转换超时，请稍后重试。' });
 }
@@ -85,7 +89,7 @@ export function suggestBookTitle(references, signal) {
 async function streamTeaching(path, data, onText, signal) {
   const useHermes = settings.provider === 'hermes';
   const credentials = useHermes ? (nativeApp ? { hermes: settings.hermes } : undefined) :
-    { deepseek: settings.deepseek, vision: settings.vision };
+    { deepseek: settings.deepseek, vision: settings.vision, visionModel: settings.visionModel };
   const response = await post(path, useHermes ? { ...data, provider: 'hermes' } : data, credentials, signal);
   if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {
     throw new Error('讲解服务没有返回有效的流式回答。');

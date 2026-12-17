@@ -219,3 +219,82 @@ test('resumes a screenshot upload without creating a second Feishu image block',
   assert.equal(uploads, 2);
   assert.equal(patches, 2);
 });
+
+test('teacher prompt covers worked examples, emphasis and style', async () => {
+  let outgoing;
+  await handleApi(post('/api/chat', question), environment, {
+    fetcher: async (_url, config) => {
+      outgoing = JSON.parse(config.body);
+      return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const system = outgoing.messages[0].content;
+  assert.match(system, /例题/);
+  assert.match(system, /重点/);
+  assert.match(system, /讲课风格/);
+});
+
+test('accepts more than eight prior turns of history', async () => {
+  const history = Array.from({ length: 20 }, (_, index) => ({
+    question: `问题 ${index}`, answer: `回答 ${index}`, references: [],
+  }));
+  let outgoing;
+  const response = await handleApi(post('/api/chat', { ...question, history }), environment, {
+    fetcher: async (_url, config) => {
+      outgoing = JSON.parse(config.body);
+      return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(outgoing.messages.length, 1 + history.length * 2 + 1);
+});
+
+test('vision requests append the no-self-answer guard and stay within the token cap', async () => {
+  const screenshots = [{ ...ref, text: undefined, method: '选文截图',
+    image: 'data:image/jpeg;base64,/9j/2Q==', width: 100, height: 80 }];
+  let body;
+  await handleApi(post('/api/chat', { ...question, references: screenshots }), environment, {
+    fetcher: async (url, config) => {
+      assert.match(url, /bigmodel\.cn/);
+      body = JSON.parse(config.body);
+      return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  assert.equal(body.model, 'glm-4v-flash');
+  assert.equal(body.max_tokens, 1024);
+  assert.match(body.messages[0].content, /自问自答/);
+});
+
+test('selects glm-4.6v and raises the token cap when the user picks it', async () => {
+  const screenshots = [{ ...ref, text: undefined, method: '选文截图',
+    image: 'data:image/jpeg;base64,/9j/2Q==', width: 100, height: 80 }];
+  let body;
+  const response = await handleApi(post('/api/chat', {
+    ...question, references: screenshots,
+    credentials: { deepseek: '', vision: 'sk-vision-test', visionModel: 'glm-4.6v' },
+  }), environment, {
+    fetcher: async (_url, config) => {
+      body = JSON.parse(config.body);
+      return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(body.model, 'glm-4.6v');
+  assert.equal(body.max_tokens, 16384);
+});
+
+test('falls back to the default vision model for an unknown name', async () => {
+  const screenshots = [{ ...ref, text: undefined, method: '选文截图',
+    image: 'data:image/jpeg;base64,/9j/2Q==', width: 100, height: 80 }];
+  let body;
+  await handleApi(post('/api/chat', {
+    ...question, references: screenshots,
+    credentials: { deepseek: '', vision: 'sk-vision-test', visionModel: 'not-a-model' },
+  }), environment, {
+    fetcher: async (_url, config) => {
+      body = JSON.parse(config.body);
+      return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  assert.equal(body.model, 'glm-4v-flash');
+});

@@ -241,6 +241,11 @@
           <button type="button" id="note-clear" class="quiet">清空本页笔迹</button>
           <button type="button" id="note-clear-blank" class="quiet">清除空白页</button>
         </div>
+        <div id="note-eraser-confirm" class="note-eraser-confirm" role="group" aria-label="圈选擦除确认" hidden>
+          <span>已圈出要擦除的区域</span>
+          <button type="button" data-lasso="confirm" class="accent">擦除</button>
+          <button type="button" data-lasso="cancel" class="quiet">取消</button>
+        </div>
       </div>
       <div id="note-pages" class="note-pages" tabindex="0"></div>
       <div id="note-pick-image" class="note-pick" hidden>
@@ -337,6 +342,10 @@
         <label id="pass-label" hidden>局域网访问口令<input id="access-code" type="password" maxlength="180" autocomplete="off"></label>
         <label id="credential-fields">DeepSeek / NK-GeniOS API Key<input id="deepseek-key" type="password" maxlength="180" autocomplete="off" placeholder="sk-… 或 NK-GeniOS 密钥"></label>
         <label id="vision-field">视觉模型 API Key（可选）<input id="vision-key" type="password" maxlength="180" autocomplete="off" placeholder="智谱 GLM-4V，留空则用 OCR"></label>
+        <label id="vision-model-field">视觉模型<select id="vision-model">
+          <option value="glm-4v-flash">glm-4v-flash（免费，识图一般）</option>
+          <option value="glm-4.6v">glm-4.6v（更强，公式更准，输出更长）</option>
+        </select></label>
         <p id="credential-status" role="status" hidden></p>
         <details class="teaching-settings">
           <summary>用户画像与回复风格</summary>

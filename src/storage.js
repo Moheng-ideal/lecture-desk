@@ -41,6 +41,7 @@ export const readState = (key) => run('state', 'get', [key]);
 export const saveState = (key, value) => run('state', 'put', [value, key], 'readwrite');
 export const listRecords = () => run('records', 'getAll', []);
 export const saveRecord = (record) => run('records', 'put', [record], 'readwrite');
+export const removeRecord = (id) => run('records', 'delete', [id], 'readwrite');
 export const listNotes = () => run('notes', 'getAll', []);
 export const getNote = (id) => run('notes', 'get', [id]);
 export const saveNote = (note) => run('notes', 'put', [note], 'readwrite');

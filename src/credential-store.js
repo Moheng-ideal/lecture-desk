@@ -1,7 +1,11 @@
 import { nativeApp } from './platform.js';
 import { readState, saveState } from './storage.js';
 
-const recordName = 'deepSeekCredential';
+// Each credential is stored under its own record name. The DeepSeek key can
+// additionally live in the Android native keystore; the vision and Hermes
+// credentials only use the encrypted IndexedDB records (the native bridge has
+// no slot for them).
+const RECORDS = { deepseek: 'deepSeekCredential', vision: 'visionCredential' };
 const hermesRecordName = 'hermesConnection';
 
 async function decryptCredential({ key, iv, encrypted }) {
@@ -22,21 +26,35 @@ async function nativeCredential(value) {
   return nativeDeepSeekKey(value);
 }
 
-export async function loadDeepSeekKey() {
+async function loadCredential(name) {
+  const recordName = RECORDS[name];
   const stored = await readState(recordName).catch(() => null);
   if (stored) return decryptCredential(stored);
-  return (await nativeCredential()) ?? '';
+  // Only the DeepSeek key has a native fallback slot.
+  if (name === 'deepseek') return (await nativeCredential()) ?? '';
+  return '';
 }
 
-export async function rememberDeepSeekKey(value) {
-  const saved = await nativeCredential(value);
-  if (saved === false && !value) throw new Error('本机已保存的 DeepSeek API Key 无法清除。');
-  if (saved || !value) {
+async function rememberCredential(name, value) {
+  const recordName = RECORDS[name];
+  if (name === 'deepseek') {
+    const saved = await nativeCredential(value);
+    if (saved === false && !value) throw new Error('本机已保存的 DeepSeek API Key 无法清除。');
+    if (saved || !value) {
+      await saveState(recordName, null);
+      return;
+    }
+  } else if (!value) {
     await saveState(recordName, null);
     return;
   }
   await saveState(recordName, await encryptCredential(value));
 }
+
+export const loadDeepSeekKey = () => loadCredential('deepseek');
+export const rememberDeepSeekKey = (value) => rememberCredential('deepseek', value);
+export const loadVisionKey = () => loadCredential('vision');
+export const rememberVisionKey = (value) => rememberCredential('vision', value);
 
 export async function loadHermesConnection() {
   const stored = await readState(hermesRecordName);

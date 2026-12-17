@@ -122,11 +122,27 @@ export function installChatSelection({ quote, notify, pageNumber }) {
     rect.style.height = `${Math.abs(y2 - y1)}px`;
   };
 
+  // Keep the anchored caret in view while dragging: when the pointer nears the
+  // top/bottom edge of the chat viewport, scroll so the selection keeps growing
+  // instead of the box sticking to the edge. Returns true if it scrolled.
+  let autoScroll = 0;
+  const follow = (endY) => {
+    const box = scroll.getBoundingClientRect();
+    const edge = 44;
+    let delta = 0;
+    if (endY > box.bottom - edge) delta = Math.min(26, endY - (box.bottom - edge));
+    else if (endY < box.top + edge) delta = Math.max(-26, endY - (box.top + edge));
+    if (!delta) return false;
+    scroll.scrollTop += delta;
+    return true;
+  };
+
   const reset = () => {
     press = null;
     pointer = null;
     anchor = null;
     drawing = false;
+    autoScroll = 0;
     rect.hidden = true;
   };
 
@@ -151,6 +167,7 @@ export function installChatSelection({ quote, notify, pageNumber }) {
       rect.hidden = false;
     }
     if (!anchor) anchor = caretAt(event.clientX, event.clientY);
+    follow(event.clientY);
     paint(pointer.x, pointer.y);
     event.preventDefault();
     event.stopPropagation();
